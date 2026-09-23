@@ -2872,7 +2872,7 @@ export async function archViewHandler(
     const preferredPort =
       typeof args.port === "number" && !isNaN(args.port)
         ? Math.floor(args.port)
-        : undefined;
+        : 60123;
     instance = await startArchServer({
       projectRoot,
       dirPath,
