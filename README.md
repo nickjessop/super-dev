@@ -13,7 +13,7 @@ Super Dev is an [MCP server](https://modelcontextprotocol.io/) for **Zed** that 
 
 🐛 **Bug hunting**: multi-stage vulnerability discovery with parallel hunters and adversarial validation (Zed skills)
 
-🎨 **Design workflows**: build, refine, and review UI surfaces with design system memory (Zed skills)
+🎨 **Living design system**: auto-building, bottom-up design system that captures rules and Good vs Bad / Anti-Pattern pairs as you build UI (Zed skill)
 
 📊 **Architecture viewer & canvas discussion**: interactive multi-diagram canvas with pan/zoom, live reload, side-by-side node inspector, bidirectional canvas commenting, and ADR history (`/arch`)
 
@@ -186,26 +186,16 @@ Two skills for proactive vulnerability discovery:
 
 **`/bug-hunt-diff`**: lightweight, diff-scoped variant. Runs on uncommitted changes or the last commit. Use after finishing a feature for a fast security/logic pass. Also used as Track B of `/code-review`.
 
-### Design Workflows
+### Living Design System
 
-> **Zed skills** — live in `skills/design/` and `skills/design-review/`, invoked via `/design` and `/design-review` or auto-detected. No MCP server dependency.
+> **Zed skill** — lives in `skills/design-system/`, invoked via `/design-system` or auto-detected when UI rules, sizing, or copy patterns are discussed. No MCP server dependency.
 
-Two skills for building and evaluating UI:
+An auto-building, bottom-up design system that captures concrete UI conventions, component pairing rules, and copy standards as you develop:
 
-**`/design`**: the do-er. Tell it what you want to work on and it figures out the mode:
-
-- **Build**: planning and implementing a new UI surface from scratch, with theme reasoning, color strategy, and layout decisions
-- **Refine**: push existing UI in a direction (bolder, quieter, refined, distill, better hierarchy, production-ready, and more)
-- **Design memory**: if `PRODUCT.md` or `DESIGN.md` don't exist in your project, it walks you through creating them first. These files capture your product's identity, brand personality, color palette, typography, and component patterns. Every subsequent design decision references them.
-
-**`/design-review`**: the critic. Pure feedback, no code changes:
-
-- AI slop detection (side-stripe borders, gradient text, glassmorphism, hero-metric templates, category-reflex palette choices)
-- Nielsen's 10 usability heuristics scored 0–4
-- Cognitive load assessment
-- Design system drift checking against `DESIGN.md`
-- Accessibility and responsive audit
-- Persona-based red flag analysis
+- **Material Design 3 (M3) Hierarchy**: Organizes rules under `docs/design-system/` into `INDEX.md`, `foundations.md`, `components.md`, `patterns.md`, and `copy.md`.
+- **Good vs. Bad / Anti-Pattern Pairs**: Every documented rule pairs the mistake (what AI typically outputs) with the exact expected implementation or copy standard.
+- **Autonomous Capture**: When you correct styling, align heights (e.g. inline inputs + buttons), or adjust copy tone during chat, the agent records the rule automatically.
+- **Pre-flight & Audit**: Agents consult `INDEX.md` and category files before writing UI code, preventing drift and repetitive corrections across sessions.
 
 ### Project Rules & Convention Cascade
 
@@ -341,7 +331,7 @@ A few deliberate design choices:
 
 **Consolidated prompts.** Slash commands are kept to a minimum by combining related workflows. `/design` handles both building new UI and refining existing surfaces rather than splitting into separate build/polish/setup commands. The agent figures out the mode from context.
 
-**Skills vs. MCP prompts.** Pure-instruction prompts with no MCP tool dependencies live as Zed skills in `skills/` (code-review, design, design-review). They're symlinked to `~/.agents/skills/` so Zed can auto-invoke them without a server round-trip. Tool-coupled prompts that orchestrate MCP tools stay in `prompts/` as MCP prompts (spec-plan, spec-execute, upstream-merge, etc.).
+**Skills vs. MCP prompts.** Pure-instruction prompts with no MCP tool dependencies live as Zed skills in `skills/` (code-review, design-system, bug-hunt, bug-hunt-diff, agent-collab). They're symlinked to `~/.agents/skills/` so Zed can auto-invoke them without a server round-trip. Tool-coupled prompts that orchestrate MCP tools stay in `prompts/` as MCP prompts (spec-plan, spec-execute, upstream-merge, etc.).
 
 **Prompts for orchestration, tools for mechanics.** Multi-step workflows like spec planning, code review, and design are driven by prompts (markdown instructions) that let the agent adapt to context. Tools handle the mechanical parts: creating files, managing state transitions, marking tasks complete, git operations. The spec workflow is the most tool-heavy, with 5 tools for managing the lifecycle, but the actual planning and decision-making happens in the prompt.
 

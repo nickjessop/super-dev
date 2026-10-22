@@ -31,7 +31,7 @@ src/
 - `npm start` — runs compiled `dist/index.js`
 - Entry point: `dist/index.js` (referenced by `run.sh`, `package.json` bin)
 - `prompts/` directory is at project root, NOT in `src/` — resolved via `import.meta.url`
-- `skills/` directory contains Zed skill folders (code-review, design, design-review) symlinked to `~/.agents/skills/`
+- `skills/` directory contains Zed skill folders (code-review, design-system, bug-hunt, bug-hunt-diff, agent-collab) symlinked to `~/.agents/skills/`
 
 ## Key Patterns
 

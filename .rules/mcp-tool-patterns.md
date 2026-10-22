@@ -75,5 +75,5 @@ Tools are registered in three groups based on their needs:
 - Handler args are `Record<string, unknown>` — cast individual fields with `as`
 - Always return `ToolResult` via `ok()` or `err()` — never construct the shape manually
 - Tool names use `snake_case` (e.g., `spec_create`, `upstream_status`)
-- Prompt filenames use `kebab-case` (e.g., `spec-plan.md`, `design-review.md`)
+- Prompt filenames use `kebab-case` (e.g., `spec-plan.md`, `upstream-merge.md`)
 - Descriptions should be concise but include enough context for the AI agent to know when to use the tool

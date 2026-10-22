@@ -813,6 +813,9 @@ export function getVendorFilePath(projectRoot: string, filename: string): string
   const safeFilename = path.basename(filename);
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidatePaths = [
+    path.join(currentDir, "..", "..", "vendor", safeFilename),
+    path.join(projectRoot, "vendor", safeFilename),
+    path.join(process.cwd(), "vendor", safeFilename),
     path.join(currentDir, "..", "..", "templates", "vendor", safeFilename),
     path.join(projectRoot, "templates", "vendor", safeFilename),
     path.join(process.cwd(), "templates", "vendor", safeFilename),
