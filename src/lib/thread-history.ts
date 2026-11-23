@@ -1,6 +1,7 @@
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import { existsSync } from "fs";
 import { join } from "path";
+import zlib from "zlib";
 import { z } from "zod";
 
 import type {
@@ -147,43 +148,66 @@ function queryDb(sql: string): string {
   return result.trim();
 }
 
+const THREAD_ID_RE = /^[a-f0-9-]{36}$/i;
+
+const STOPWORDS = new Set(
+  "a an and are as at be by for from how i in is it of on or the to was what when where which who why with".split(
+    " ",
+  ),
+);
+
+function decompressZstd(buf: Buffer): Buffer {
+  // Node 22.15+ / 23.8+ ship zstd in zlib; fall back to the zstd CLI otherwise.
+  const zstdDecompressSync = (
+    zlib as unknown as { zstdDecompressSync?: (b: Buffer) => Buffer }
+  ).zstdDecompressSync;
+  if (typeof zstdDecompressSync === "function") {
+    return zstdDecompressSync(buf);
+  }
+  return execFileSync("zstd", ["-d", "-c", "-q"], {
+    input: buf,
+    maxBuffer: 512 * 1024 * 1024,
+    timeout: 10000,
+  });
+}
+
 function readThreadData(threadId: string): ThreadData & { title?: string } {
   if (!existsSync(THREADS_DB)) {
     throw new Error(`Zed threads database not found at: ${THREADS_DB}`);
   }
-
-  const tmpZst = `/tmp/zed_thread_${threadId}.zst`;
-  const tmpJson = `/tmp/zed_thread_${threadId}.json`;
-
-  execSync(
-    `sqlite3 -readonly "${THREADS_DB}" "SELECT writefile('${tmpZst}', data) FROM threads WHERE id = '${threadId}'"`,
-    { encoding: "utf-8", timeout: 10000 },
-  );
-
-  execSync(`zstd -d "${tmpZst}" -o "${tmpJson}" --force -q`, {
-    encoding: "utf-8",
-    timeout: 10000,
-  });
-
-  const content = execSync(`cat "${tmpJson}"`, {
-    encoding: "utf-8",
-    maxBuffer: 50 * 1024 * 1024,
-  });
-
-  try {
-    execSync(`rm -f "${tmpZst}" "${tmpJson}"`, { encoding: "utf-8" });
-  } catch {
-    // Ignore cleanup errors
+  if (!THREAD_ID_RE.test(threadId)) {
+    throw new Error(`Invalid thread ID: ${threadId}`);
   }
 
-  return JSON.parse(content) as ThreadData & { title?: string };
+  // One sqlite3 process; blob comes back as hex on stdout, no temp files.
+  const hex = execFileSync(
+    "sqlite3",
+    [
+      "-readonly",
+      THREADS_DB,
+      `SELECT data_type, hex(data) FROM threads WHERE id = '${threadId}'`,
+    ],
+    { encoding: "utf-8", maxBuffer: 256 * 1024 * 1024, timeout: 10000 },
+  ).trim();
+
+  if (!hex) throw new Error(`Thread not found: ${threadId}`);
+  const sep = hex.indexOf("|");
+  const dataType = hex.slice(0, sep);
+  const raw = Buffer.from(hex.slice(sep + 1), "hex");
+  const json = dataType === "zstd" ? decompressZstd(raw) : raw;
+
+  return JSON.parse(json.toString("utf-8")) as ThreadData & { title?: string };
 }
 
 function extractThreadText(
   threadData: ThreadData & { title?: string },
+  summary?: string,
 ): string {
   const parts: string[] = [];
-  if (threadData.title) {
+  if (summary) {
+    parts.push(`# ${summary}`);
+  }
+  if (threadData.title && threadData.title !== summary) {
     parts.push(`# ${threadData.title}`);
   }
 
@@ -305,13 +329,19 @@ const threadSearchSchema = {
     .number()
     .optional()
     .describe(
-      "How many recent threads to search through (default: 10, max: 50). " +
-        "More threads = slower but more thorough.",
+      "How many recent threads to scan full content of (default: 100, max: 500). " +
+        "Up to the same number of older threads whose title matches the query are scanned in addition.",
     ),
   project_filter: z
     .string()
     .optional()
     .describe("Only search threads from this project folder (substring match)"),
+  include_subagents: z
+    .boolean()
+    .optional()
+    .describe(
+      "Include sub-agent threads (spawned by another thread). Default: false",
+    ),
 };
 
 const TOC_THRESHOLD = 20;
@@ -480,15 +510,37 @@ export const threadHistoryTools: ToolDef[] = [
     schema: threadSearchSchema,
     handler: async (args, _ctx): Promise<ToolResult> => {
       const query = (args.query as string).toLowerCase();
-      const threadCount = Math.min((args.thread_count as number) || 10, 50);
+      const threadCount = Math.min((args.thread_count as number) || 100, 500);
 
-      let whereClause = "";
+      const conditions: string[] = [];
+      if (!args.include_subagents) {
+        conditions.push("parent_id IS NULL");
+      }
       if (args.project_filter) {
         const filter = (args.project_filter as string).replace(/'/g, "''");
-        whereClause = `WHERE folder_paths LIKE '%${filter}%'`;
+        conditions.push(`folder_paths LIKE '%${filter}%'`);
       }
 
-      const sql = `SELECT id, summary, updated_at, folder_paths FROM threads ${whereClause} ORDER BY updated_at DESC LIMIT ${threadCount}`;
+      const queryTerms = [...new Set(query.split(/\s+/).filter(Boolean))];
+      const significantTerms = queryTerms.filter((t) => !STOPWORDS.has(t));
+      const rankTerms =
+        significantTerms.length > 0 ? significantTerms : queryTerms;
+      // Partial matches must hit at least half of the meaningful terms.
+      const minHits = Math.max(1, Math.ceil(rankTerms.length / 2));
+
+      // Recent window, plus any older thread whose title mentions a term.
+      const titleMatch = rankTerms
+        .map((t) => `summary LIKE '%${t.replace(/'/g, "''")}%'`)
+        .join(" OR ");
+      const baseWhere = conditions.length
+        ? `WHERE ${conditions.join(" AND ")}`
+        : "";
+      const titleWhere = `WHERE ${[...conditions, `(${titleMatch})`].join(" AND ")}`;
+      const sql =
+        `SELECT id, summary, updated_at, folder_paths FROM (` +
+        `SELECT * FROM (SELECT id, summary, updated_at, folder_paths FROM threads ${baseWhere} ORDER BY updated_at DESC LIMIT ${threadCount}) ` +
+        `UNION SELECT * FROM (SELECT id, summary, updated_at, folder_paths FROM threads ${titleWhere} ORDER BY updated_at DESC LIMIT ${threadCount})` +
+        `) ORDER BY updated_at DESC`;
       const raw = queryDb(sql);
 
       if (!raw) {
@@ -505,44 +557,51 @@ export const threadHistoryTools: ToolDef[] = [
         summary: string;
         updated_at: string;
         folder_paths?: string;
+        hits: number;
+        titleHits: number;
         snippets: string[];
       }
       const matches: SearchMatch[] = [];
 
-      const queryTerms = query.split(/\s+/).filter(Boolean);
-
       for (const row of rows) {
         try {
           const data = readThreadData(row.id);
-          const text = extractThreadText(data);
+          const text = extractThreadText(data, row.summary);
           const lowerText = text.toLowerCase();
 
-          if (queryTerms.every((term) => lowerText.includes(term))) {
-            const lines = text.split("\n");
-            const matchingLines: string[] = [];
+          const hits = rankTerms.filter((t) => lowerText.includes(t)).length;
+          if (hits < minHits) continue;
 
-            for (let i = 0; i < lines.length; i++) {
-              const lowerLine = lines[i].toLowerCase();
-              if (queryTerms.some((term) => lowerLine.includes(term))) {
-                const start = Math.max(0, i - 1);
-                const end = Math.min(lines.length - 1, i + 1);
-                const snippet = lines
-                  .slice(start, end + 1)
-                  .map((l) => l.slice(0, 200))
-                  .join("\n");
-                matchingLines.push(snippet);
-                if (matchingLines.length >= 5) break;
-              }
-            }
-
-            matches.push({
-              id: row.id,
-              summary: row.summary,
-              updated_at: row.updated_at,
-              folder_paths: row.folder_paths,
-              snippets: matchingLines,
-            });
+          // Prefer lines that contain the most terms.
+          const lines = text.split("\n");
+          const scored: { i: number; score: number }[] = [];
+          for (let i = 0; i < lines.length; i++) {
+            const lowerLine = lines[i].toLowerCase();
+            const score = rankTerms.filter((t) => lowerLine.includes(t)).length;
+            if (score > 0) scored.push({ i, score });
           }
+          scored.sort((a, b) => b.score - a.score || a.i - b.i);
+          const snippets = scored.slice(0, 5).map(({ i }) =>
+            lines
+              .slice(Math.max(0, i - 1), Math.min(lines.length, i + 2))
+              .map((l) => l.slice(0, 200))
+              .join("\n"),
+          );
+
+          const lowerSummary = (row.summary || "").toLowerCase();
+          const titleHits = rankTerms.filter((t) =>
+            lowerSummary.includes(t),
+          ).length;
+
+          matches.push({
+            id: row.id,
+            summary: row.summary,
+            updated_at: row.updated_at,
+            folder_paths: row.folder_paths,
+            hits,
+            titleHits,
+            snippets,
+          });
         } catch (searchErr: unknown) {
           const message =
             searchErr instanceof Error ? searchErr.message : String(searchErr);
@@ -557,25 +616,39 @@ export const threadHistoryTools: ToolDef[] = [
           content: [
             {
               type: "text" as const,
-              text: `No matches for "${args.query}" in the last ${threadCount} threads.`,
+              text: `No matches for "${args.query}" in ${rows.length} threads searched.`,
             },
           ],
         };
       }
 
-      const output = matches.map((m) => {
+      // Most terms matched, then title matches, then most recent
+      // (rows are already recent-first and sort is stable).
+      matches.sort((a, b) => b.hits - a.hits || b.titleHits - a.titleHits);
+      const shown = matches.slice(0, 20);
+
+      const output = shown.map((m) => {
         const updated = new Date(m.updated_at).toLocaleString();
         const snippetText = m.snippets
           .map((s) => `  > ${s.replace(/\n/g, "\n  > ")}`)
           .join("\n  ---\n");
-        return `### ${m.summary}\nID: \`${m.id}\` | Updated: ${updated} | Project: ${m.folder_paths}\n\n${snippetText}`;
+        const matchLabel =
+          m.hits === rankTerms.length
+            ? "all terms"
+            : `${m.hits}/${rankTerms.length} terms`;
+        return `### ${m.summary}\nID: \`${m.id}\` | Updated: ${updated} | Project: ${m.folder_paths} | Matched: ${matchLabel}\n\n${snippetText}`;
       });
+
+      const more =
+        matches.length > shown.length
+          ? `\n\n> _Showing top ${shown.length} of ${matches.length} matches. Refine the query or use project_filter._`
+          : "";
 
       return {
         content: [
           {
             type: "text" as const,
-            text: `## Search Results for "${args.query}" (${matches.length} matches in ${rows.length} threads)\n\n${output.join("\n\n---\n\n")}`,
+            text: `## Search Results for "${args.query}" (${matches.length} matches in ${rows.length} threads)\n\n${output.join("\n\n---\n\n")}${more}`,
           },
         ],
       };

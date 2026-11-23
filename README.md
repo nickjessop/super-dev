@@ -218,7 +218,7 @@ Search and read past Zed agent threads directly from the agent panel. Useful for
 
 - **`thread_active`**: view currently open, unarchived chats across all Zed workspaces, with titles, projects, and last-interaction times.
 - **`thread_list`**: browse recent threads with summaries, timestamps, and project folders. Filter by project, search query, or `active_only: true`.
-- **`thread_search`**: full-text search across conversation content (not just titles). Decompresses zstd-compressed thread data and searches the actual messages.
+- **`thread_search`**: full-text search across conversation content and titles. Decompresses zstd-compressed thread data and searches the actual messages. Scans the 100 most recent threads (`thread_count`, max 500) plus older threads whose title matches. Threads matching at least half the query's non-stopword terms are returned, ranked by terms matched, then title match, then recency. Sub-agent threads are excluded unless `include_subagents: true`.
 - **`thread_read`**: read a specific thread. Large threads (20+ messages) return a table of contents first; use offset or search to navigate to specific sections. Supports message truncation to manage context usage.
 
 ### Multi-Agent Collaboration (`/agent-collab`)
