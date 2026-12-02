@@ -1198,7 +1198,9 @@ async function startMerge(
     }
 
     const finalConflicts = await listConflicts(projectRoot);
-    const allChangedFiles = await gitPaths(["diff", "--name-only", "-z", "HEAD"], projectRoot);
+    // --no-renames: a rename would otherwise list only its destination, so a
+    // path policy could never restore the deleted source.
+    const allChangedFiles = await gitPaths(["diff", "--name-only", "-z", "--no-renames", "HEAD"], projectRoot);
 
     const mergeState: MergeState = {
       branch: mergeBranch,

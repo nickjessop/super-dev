@@ -494,6 +494,47 @@ test("re-timestamping catches an upstream migration that git would detect as a r
   }
 });
 
+test("resolve_batch ours restores the source of an upstream rename under an ours path", async () => {
+  const body = "create table a (id int);\ncreate table b (id int);\ncreate table c (id int);\ncreate table d (id int);\n";
+  const fx = buildForkPair({ "migrations/20000101000000_init.sql": body });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json":
+          JSON.stringify({
+            reTimestampMigrations: false,
+            paths: [{ path: "migrations/**", policy: "ours", why: "our migrations" }],
+          }) + "\n",
+      },
+      "fork",
+    );
+    commitFiles(
+      fx.up,
+      {
+        "migrations/20000101000000_init.sql": null,
+        "migrations/20200101000000_init.sql": body + "create table e (id int);\n",
+      },
+      "upstream renames init",
+    );
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.ok(state.allChangedFiles.includes("migrations/20000101000000_init.sql"));
+
+    const batch = await call("upstream_resolve_batch", { strategy: "ours" }, fx.fork);
+    assert.equal(batch.isError, undefined, text(batch));
+    assert.equal(g(fx.fork, "ls-files", "--", "migrations"), "migrations/20000101000000_init.sql");
+    assert.equal(readFileSync(join(fx.fork, "migrations/20000101000000_init.sql"), "utf8"), body);
+    assert.equal(existsSync(join(fx.fork, "migrations/20200101000000_init.sql")), false);
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no", "--", "migrations"), "");
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test("complete refuses to report success after the merge was aborted outside the tool", async () => {
   const fx = buildForkPair({ "base.txt": "base\n" });
   try {
