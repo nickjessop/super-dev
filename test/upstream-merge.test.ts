@@ -430,3 +430,34 @@ test("resolve_batch by category only touches conflicts, not files that merged cl
     fx.cleanup();
   }
 });
+
+test("re-timestamping renames upstream-added migrations but leaves untracked local ones alone", async () => {
+  const fx = buildForkPair({ "migrations/20000101000000_init.sql": "select 0;\n" });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json": JSON.stringify({ migrationsDir: "migrations" }) + "\n",
+        "migrations/20300101000000_local.sql": "select 'local';\n",
+      },
+      "fork",
+    );
+    commitFiles(fx.up, { "migrations/20200101000000_up.sql": "-- 20200101000000_up\nselect 1;\n" }, "upstream");
+    const wip = join(fx.fork, "migrations", "20250101000000_wip.sql");
+    writeFileSync(wip, "-- 20250101000000 work in progress\n");
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+
+    const staged = g(fx.fork, "diff", "--cached", "--name-only", "HEAD", "--", "migrations").split("\n");
+    assert.deepEqual(staged, ["migrations/20300101000001_up.sql"]);
+    assert.equal(
+      readFileSync(join(fx.fork, "migrations/20300101000001_up.sql"), "utf-8"),
+      "-- 20300101000001_up\nselect 1;\n",
+    );
+    assert.equal(readFileSync(wip, "utf-8"), "-- 20250101000000 work in progress\n");
+    assert.equal(g(fx.fork, "ls-files", "--", "migrations/20250101000000_wip.sql"), "");
+  } finally {
+    fx.cleanup();
+  }
+});

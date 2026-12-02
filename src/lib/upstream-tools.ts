@@ -6,7 +6,6 @@ import {
   writeFileSync,
   mkdirSync,
   unlinkSync,
-  readdirSync,
 } from "fs";
 import { join, dirname, relative, resolve, isAbsolute, sep } from "path";
 import { z } from "zod";
@@ -709,7 +708,9 @@ async function handleReTimestampMigrations(
     return [];
   }
 
-  const migrationsDir = (config.migrationsDir || DEFAULT_MIGRATIONS_DIR).replace(/\/+$/, "");
+  const migrationsDir = (config.migrationsDir || DEFAULT_MIGRATIONS_DIR)
+    .replace(/^(\.\/)+/, "")
+    .replace(/\/+$/, "");
   const absMigrationsDir = join(projectRoot, migrationsDir);
 
   if (!existsSync(absMigrationsDir)) {
@@ -737,16 +738,21 @@ async function handleReTimestampMigrations(
     }
   }
 
-  let currentFiles: string[] = [];
+  // Incoming = migrations the merge staged as new. Untracked local files on
+  // disk are not upstream's and must never be renamed or staged here.
+  let addedByMerge: string[] = [];
   try {
-    currentFiles = readdirSync(absMigrationsDir).filter((f) => f.endsWith(".sql"));
+    addedByMerge = await gitPaths(
+      ["diff", "--cached", "--name-only", "-z", "--diff-filter=A", "HEAD", "--", migrationsDir],
+      projectRoot,
+    );
   } catch {
     return [];
   }
 
-  const incomingFiles = currentFiles.filter(
-    (f) => !headMigrations.includes(`${migrationsDir}/${f}`),
-  );
+  const incomingFiles = addedByMerge
+    .filter((p) => p.endsWith(".sql") && p === `${migrationsDir}/${p.split("/").pop()}`)
+    .map((p) => p.slice(migrationsDir.length + 1));
 
   if (incomingFiles.length === 0) {
     return [];
