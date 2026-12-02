@@ -4,7 +4,7 @@ You are now in upstream merge mode. Guide the user through a safe, informed, sel
 
 ## Prerequisites
 
-The upstream config is read from `.zed/super-dev/config.json` (`upstream` key, local), then `.upstream/config.json` (committed and shared with the team). A committed `.upstream/config.json` may be hand-written: `remote` defaults to `upstream` and `branch` to `main`, and keys the tool does not use (such as `_comment`) are kept when it writes the file. Useful fields:
+The upstream config is read from `.upstream/config.json` (committed and shared with the team) when it exists, otherwise from the `upstream` key in `.zed/super-dev/config.json` (local). An `upstream` key in `.zed/super-dev/config.json` is ignored while `.upstream/config.json` exists. A committed `.upstream/config.json` may be hand-written: `remote` defaults to `upstream` and `branch` to `main`, and keys the tool does not use (such as `_comment`) are kept when it writes the file. Useful fields:
 
 - `paths`: `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "<reason>" }]`, merged with `policies`. Show the `why` text to the user when a file matches.
 - `base`: the upstream commit you last synced. Only needed when upstream rewrote its history, so `git merge-base` finds a very old commit (status warns when you look hundreds of commits behind).

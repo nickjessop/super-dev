@@ -146,7 +146,7 @@ test("loadConfig falls back to .upstream/config.json when neither .zed nor .supe
   }
 });
 
-test("loadConfig prioritizes .zed/super-dev/config.json over .upstream/config.json", () => {
+test("loadConfig prioritizes .upstream/config.json over a .zed/super-dev/config.json upstream key", () => {
   const { root, cleanup } = createTempProject();
   try {
     const zedConfig: UpstreamConfig = { ...mockConfig, branch: "zed-branch" };
@@ -159,7 +159,17 @@ test("loadConfig prioritizes .zed/super-dev/config.json over .upstream/config.js
     writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(legacyConfig, null, 2) + "\n");
 
     const loaded = loadConfig(root);
-    assert.equal(loaded?.branch, "zed-branch");
+    assert.equal(loaded?.branch, "legacy-branch");
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadConfig uses the .zed/super-dev/config.json upstream key when .upstream/config.json is absent", () => {
+  const { root, cleanup } = createTempProject();
+  try {
+    saveSuperDevConfig(root, { upstream: { ...mockConfig, branch: "zed-branch" } });
+    assert.equal(loadConfig(root)?.branch, "zed-branch");
   } finally {
     cleanup();
   }

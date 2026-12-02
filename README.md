@@ -248,7 +248,7 @@ Configure via env vars in your Zed settings: `SUPER_DEV_VOICE` (voice name), `SU
 
 For projects that fork or customize an upstream template repository. Run `/upstream-merge` to start a guided merge workflow.
 
-**Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config. A committed `.upstream/config.json` is the shared config: when it exists the tool reads and writes only that file, keeps keys it does not use (such as `_comment`), and never adds a shadowing `upstream` key to `.zed/super-dev/config.json`. Without it, the config goes to `.zed/super-dev/config.json` (local, gitignored). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
+**Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config. A committed `.upstream/config.json` is the shared config: when it exists the tool reads and writes only that file, keeps keys it does not use (such as `_comment`), and never adds a shadowing `upstream` key to `.zed/super-dev/config.json`. An `upstream` key left in `.zed/super-dev/config.json` by an older version is ignored, with a warning, while `.upstream/config.json` exists. Without it, the config goes to `.zed/super-dev/config.json` (local, gitignored). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
 
 - **Policies**: files to `always_ours` (keep your version), `always_theirs` (take upstream), or `manual_review` (always stop and ask)
 - **paths**: per-path rules, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]`, merged with `policies`. The `why` text is shown for manual-review files.

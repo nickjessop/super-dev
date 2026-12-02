@@ -221,26 +221,34 @@ function readJsonObject(path: string): Record<string, unknown> {
 }
 
 function loadConfigEntry(projectRoot: string): ConfigEntry | null {
-  // 1. .zed/super-dev/config.json (or legacy .super-dev/config.json), `upstream` key
   const superDevConfig = loadSuperDevConfig(projectRoot);
+
+  // 1. .upstream/config.json (committed, shared, possibly hand-written). When it
+  //    exists it is the source of truth, matching saveConfig's write target.
+  const upstreamConfigPath = getLegacyConfigPath(projectRoot);
+  if (existsSync(upstreamConfigPath)) {
+    try {
+      const entry = {
+        config: normalizeConfig(readJsonObject(upstreamConfigPath)),
+        source: relative(projectRoot, upstreamConfigPath),
+      };
+      if (isRecord(superDevConfig.upstream)) {
+        console.warn(
+          `[upstream] Ignoring the "upstream" key in ${relative(projectRoot, getSuperDevConfigPath(projectRoot))}: ${entry.source} takes priority. Remove the key to silence this warning.`,
+        );
+      }
+      return entry;
+    } catch (err) {
+      console.warn(`[upstream] Failed to parse config at ${upstreamConfigPath}:`, err);
+    }
+  }
+
+  // 2. .zed/super-dev/config.json (or legacy .super-dev/config.json), `upstream` key
   if (isRecord(superDevConfig.upstream)) {
     return {
       config: normalizeConfig(superDevConfig.upstream),
       source: relative(projectRoot, getSuperDevConfigPath(projectRoot)),
     };
-  }
-
-  // 2. .upstream/config.json (committed, possibly hand-written)
-  const upstreamConfigPath = getLegacyConfigPath(projectRoot);
-  if (existsSync(upstreamConfigPath)) {
-    try {
-      return {
-        config: normalizeConfig(readJsonObject(upstreamConfigPath)),
-        source: relative(projectRoot, upstreamConfigPath),
-      };
-    } catch (err) {
-      console.warn(`[upstream] Failed to parse config at ${upstreamConfigPath}:`, err);
-    }
   }
 
   // 3. Root legacy .upstream.json (migrated on first read)
@@ -1025,7 +1033,7 @@ async function initUpstream(
       output += `\n⚠️ Remote ${remote} already points to ${existingUrl}, not ${opts.remote_url}. It was left unchanged.\n`;
     }
     if (shadowed) {
-      output += `\n⚠️ ${relative(projectRoot, getSuperDevConfigPath(projectRoot))} has an "upstream" key, which takes priority over ${written}. Remove it to use the shared config.\n`;
+      output += `\n⚠️ ${relative(projectRoot, getSuperDevConfigPath(projectRoot))} also has an "upstream" key. It is ignored because ${written} takes priority; remove it to avoid confusion.\n`;
     }
     output += `\nNext step: Run upstream_status (without remote_url) to fetch and check upstream status.`;
     return ok(output);
