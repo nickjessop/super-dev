@@ -4,18 +4,24 @@ You are now in upstream merge mode. Guide the user through a safe, informed, sel
 
 ## Prerequisites
 
-Before starting, ensure the project has an `.upstream.json` config file. If not, ask the user for:
+The upstream config is read from `.zed/super-dev/config.json` (`upstream` key, local), then `.upstream/config.json` (committed and shared with the team). A committed `.upstream/config.json` may be hand-written: `remote` defaults to `upstream` and `branch` to `main`, and keys the tool does not use (such as `_comment`) are kept when it writes the file. Useful fields:
+
+- `paths`: `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "<reason>" }]`, merged with `policies`. Show the `why` text to the user when a file matches.
+- `base`: the upstream commit you last synced. Only needed when upstream rewrote its history, so `git merge-base` finds a very old commit (status warns when you look hundreds of commits behind).
+- `verify` (or `afterMerge`): gates for `upstream_verify`, either shell strings or `{ "command", "expect_empty", "expect_output" }`.
+
+If there is no config, ask the user for:
 - The upstream repository URL
 - The upstream branch to track (usually `main`)
 - Any known customization policies (files to always keep, always take, etc.)
 
-Then call `upstream_status` with the `remote_url` to set things up.
+Then call `upstream_status` with the `remote_url` to set things up. If a config already exists, this only adds the git remote and records `remote`/`branch`.
 
 ## Workflow
 
 ### Phase 1: Assessment
 
-1. Call `upstream_status` (with `verbose: true`) to see what's new upstream
+1. Call `upstream_status` (with `verbose: true`) to see what's new upstream. Check the reported base: if it comes from `git merge-base` and the commit count is implausibly large, upstream probably rewrote history. Ask the user for the last-synced upstream commit and pass it as `base` (or record it in the config).
 2. Present the user with a changelog-style summary:
    - How many commits behind
    - Key themes (deps updates, new features, bug fixes, breaking changes)
@@ -24,7 +30,7 @@ Then call `upstream_status` with the `remote_url` to set things up.
 
 ### Phase 2: Start Merge
 
-1. Call `upstream_status` with `start_merge: true` to create the merge branch and attempt the merge
+1. Call `upstream_status` with `start_merge: true` to attempt the merge. It creates an `upstream-merge-<timestamp>` branch by default; pass `merge_branch` to use a named branch (the current branch merges in place, a missing one is created from HEAD). Untracked files do not block the merge. Only the `merge` strategy exists.
 2. If there are conflicts, present them organized by category
 3. Call `upstream_categorize_changes` to get the full picture of ALL changed files
 
@@ -32,9 +38,9 @@ Then call `upstream_status` with the `remote_url` to set things up.
 
 Work through conflicts systematically:
 
-1. **Auto-resolve by policy**: Call `upstream_resolve_batch` for files with clear policies:
-   - Files marked `always_theirs` → take upstream
-   - Files marked `always_ours` → keep ours
+1. **Apply path policies**: Call `upstream_resolve_batch` with `strategy: "ours"` and again with `strategy: "theirs"`. This applies to every changed file with a matching policy, conflicted or not:
+   - `always_theirs` / `theirs` paths → take the upstream version
+   - `always_ours` / `ours` paths → keep the HEAD version; files upstream added under these paths are removed
    
 2. **Resolve by category**: For each remaining category, discuss with the user:
    - Show the conflict using `upstream_diff_file`
@@ -139,7 +145,7 @@ For each pattern change detected:
 
 ### Phase 6: Verification
 
-1. Call `upstream_verify` to run typecheck and lint
+1. Call `upstream_verify`. It runs the config's `verify` (or `afterMerge`) gates, falling back to typecheck and lint for the detected package manager
 2. If errors exist, categorize them:
    - **Caused by upstream changes** (new stricter types, removed APIs) → fix them
    - **Pre-existing issues** (the code had these before) → note but don't block
@@ -150,9 +156,9 @@ For each pattern change detected:
 
 ### Phase 7: Complete
 
-1. Ask user: **"All checks pass. Ready to commit and merge to main?"**
-2. Call `upstream_complete` with a descriptive commit message
-3. Remind user to push: `git push origin main`
+1. Ask user: **"All checks pass. Ready to commit the merge?"**
+2. Call `upstream_complete` with a descriptive commit message. It stages tracked files only (`git add -u`) and commits on the merge branch; the commit has upstream as its second parent. It does not touch any other branch unless you pass `merge_to`.
+3. Suggest pushing the merge branch and opening a PR. Only pass `merge_to` if the user explicitly asks to merge into another branch locally.
 
 ## Decision Heuristics
 
@@ -198,8 +204,8 @@ Dependency changes often cascade:
 ## Recovery
 
 If anything goes wrong:
-- Call `upstream_abort` to undo everything and return to the previous state
-- The merge branch and state file will be cleaned up
+- Call `upstream_abort` to undo the merge (`git merge --abort`)
+- If the tool created the merge branch, it returns to the previous branch and deletes it; an in-place merge stays on its branch
 - You can start fresh with `upstream_status` and `start_merge: true`
 
-Begin by checking if `.upstream.json` exists. If not, help the user set it up with `upstream_status` (passing `remote_url`). Then call `upstream_status` to assess what's available upstream.
+Begin by checking whether an upstream config exists (`.upstream/config.json` or the `upstream` key in `.zed/super-dev/config.json`). If not, help the user set it up with `upstream_status` (passing `remote_url`). Then call `upstream_status` to assess what's available upstream.

@@ -248,19 +248,37 @@ Configure via env vars in your Zed settings: `SUPER_DEV_VOICE` (voice name), `SU
 
 For projects that fork or customize an upstream template repository. Run `/upstream-merge` to start a guided merge workflow.
 
-**Setup**: call `upstream_status` with `remote_url` to configure your upstream remote. Creates `.upstream/config.json` with:
+**Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config. A committed `.upstream/config.json` is the shared config: when it exists the tool reads and writes only that file, keeps keys it does not use (such as `_comment`), and never adds a shadowing `upstream` key to `.zed/super-dev/config.json`. Without it, the config goes to `.zed/super-dev/config.json` (local, gitignored). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
 
 - **Policies**: files to `always_ours` (keep your version), `always_theirs` (take upstream), or `manual_review` (always stop and ask)
+- **paths**: per-path rules, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]`, merged with `policies`. The `why` text is shown for manual-review files.
+- **base**: the upstream commit you last synced. Only needed when upstream rewrote its history and `git merge-base` finds a very old commit. The tool then three-way merges against `base` and records a normal merge with upstream as the second parent, so later syncs find the right merge-base on their own and `base` goes stale harmlessly.
+- **verify** (alias **afterMerge**): gates for `upstream_verify`. Each entry is a shell string (passes on exit 0) or `{ "command", "expect_empty": true, "expect_output": "..." }`. Defaults to typecheck and lint for the detected package manager. `verify_timeout_ms` defaults to 600000. These commands run through a shell by design, because they come from your committed config; all git calls run without a shell.
+- **migrationsDir**: where SQL migrations live (default `supabase/migrations`).
 - **reTimestampMigrations**: By default (`true`), upstream Supabase database migrations are dynamically re-timestamped to the moment of the merge to prevent chronological execution errors in your CI/CD pipelines. Set to `false` to disable this behavior.
 - **Categories**: group files by type (dependencies, UI components, infrastructure) with glob patterns
 
+```json
+{
+  "_comment": ["Kept as-is by the tool."],
+  "base": "d58f6b277c333c41f8066b89fb3dc187fdf73b0a",
+  "paths": [
+    { "path": "supabase/migrations/**", "policy": "ours", "why": "Our database history." }
+  ],
+  "verify": [
+    "pnpm typecheck",
+    { "command": "pnpm supabase db diff", "expect_empty": true }
+  ]
+}
+```
+
 **Merge workflow:**
 
-1. **Assessment**: check how many commits you're behind, review what changed
-2. **Start merge**: creates a dedicated branch, identifies conflicts, categorizes all changed files
-3. **Resolution**: batch-resolve files with clear policies, then work through manual conflicts one by one with diffs and recommendations
-4. **Verification**: run typecheck, lint, and tests to validate the result
-5. **Complete**: commit, merge to target branch, clean up
+1. **Assessment**: check how many commits you're behind since the base, review what changed
+2. **Start merge**: merges on a new `upstream-merge-<timestamp>` branch, or on `merge_branch` (the current branch merges in place). Untracked files do not block it. Only the `merge` strategy exists; `rebase` was never implemented and has been removed.
+3. **Resolution**: `upstream_resolve_batch` applies ours/theirs policies to every changed file, not only conflicts, so files upstream adds under an `ours` path are removed. Then work through manual conflicts one by one with diffs and recommendations
+4. **Verification**: run the configured gates (or typecheck and lint)
+5. **Complete**: commits tracked files only (`git add -u`) on the merge branch and stops. It merges into another branch only when you pass `merge_to`; it no longer merges into `main` by default.
 
 Merge-resolution tools (`upstream_categorize_changes`, `upstream_resolve_file`, `upstream_resolve_batch`, `upstream_diff_file`, `upstream_verify`, `upstream_complete`, `upstream_abort`) are hidden until a merge is active, then disappear when it completes.
 
