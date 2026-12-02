@@ -1497,7 +1497,7 @@ const upstreamResolveBatchSchema = {
   category: z
     .string()
     .optional()
-    .describe("Resolve every changed file in this category, conflicted or not"),
+    .describe("Resolve every unresolved conflict in this category. Files that merged cleanly are left alone; name them in `files` to override them."),
 };
 
 async function upstreamResolveBatch(
@@ -1523,7 +1523,9 @@ async function upstreamResolveBatch(
   if (files && files.length > 0) {
     targetFiles = files;
   } else if (category) {
-    targetFiles = state.allChangedFiles.filter(
+    // Conflicts only: a category is broad (e.g. every package.json), so taking
+    // one side for it must not overwrite files that already merged cleanly.
+    targetFiles = state.conflicts.filter(
       (f) => categorizeFile(f, config.categories) === category && !state.resolved[f],
     );
   } else {
@@ -1987,7 +1989,7 @@ export const upstreamTools: ToolDef[] = [
   {
     name: "upstream_resolve_batch",
     description:
-      "Apply ours/theirs to many files at once by path policy, category, or explicit list. Covers non-conflicted files too, so upstream-added files under an `ours` path are removed.",
+      "Apply ours/theirs to many files at once by path policy, category, or explicit list. Path-policy mode covers non-conflicted files too, so upstream-added files under an `ours` path are removed; category mode touches only conflicts.",
     schema: upstreamResolveBatchSchema,
     handler: upstreamResolveBatch,
   },

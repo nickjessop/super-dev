@@ -375,3 +375,58 @@ test("strategy no longer offers rebase", () => {
   const strategy = status.schema.strategy as unknown as { unwrap: () => { options: string[] } };
   assert.deepEqual(strategy.unwrap().options, ["merge"]);
 });
+
+/** Upstream and a fork cloned from it, both sharing `baseFiles`. */
+function buildForkPair(baseFiles: Record<string, string>): {
+  root: string;
+  up: string;
+  fork: string;
+  cleanup: () => void;
+} {
+  const { root, cleanup } = tempDir();
+  const up = join(root, "up");
+  const fork = join(root, "fork");
+  initRepo(up);
+  commitFiles(up, baseFiles, "initial");
+  g(root, "clone", "-q", "-o", "upstream", up, fork);
+  configureRepo(fork);
+  return { root, up, fork, cleanup };
+}
+
+test("resolve_batch by category only touches conflicts, not files that merged cleanly", async () => {
+  const fx = buildForkPair({
+    "a/package.json": "1\n2\n3\n4\n5\n",
+    "b/package.json": "x\n",
+  });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json": JSON.stringify({ categories: { dependencies: ["**/package.json"] } }) + "\n",
+        "a/package.json": "1-fork\n2\n3\n4\n5\n",
+        "b/package.json": "x-fork\n",
+      },
+      "fork",
+    );
+    commitFiles(fx.up, { "a/package.json": "1\n2\n3\n4\n5-up\n", "b/package.json": "x-up\n" }, "upstream");
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.deepEqual(state.conflicts, ["b/package.json"]);
+    assert.ok(state.allChangedFiles.includes("a/package.json"));
+
+    const batch = await call("upstream_resolve_batch", { strategy: "theirs", category: "dependencies" }, fx.fork);
+    assert.equal(batch.isError, undefined, text(batch));
+    assert.match(text(batch), /Files resolved: 1\n/);
+    assert.equal(readFileSync(join(fx.fork, "b/package.json"), "utf-8"), "x-up\n");
+    assert.equal(
+      readFileSync(join(fx.fork, "a/package.json"), "utf-8"),
+      "1-fork\n2\n3\n4\n5-up\n",
+      "the clean three-way merge keeps the fork's change",
+    );
+  } finally {
+    fx.cleanup();
+  }
+});

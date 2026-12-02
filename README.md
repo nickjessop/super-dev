@@ -276,7 +276,7 @@ For projects that fork or customize an upstream template repository. Run `/upstr
 
 1. **Assessment**: check how many commits you're behind since the base, review what changed
 2. **Start merge**: merges on a new `upstream-merge-<timestamp>` branch, or on `merge_branch` (the current branch merges in place). Untracked files do not block it. Only the `merge` strategy exists; `rebase` was never implemented and has been removed.
-3. **Resolution**: `upstream_resolve_batch` applies ours/theirs policies to every changed file, not only conflicts, so files upstream adds under an `ours` path are removed. Then work through manual conflicts one by one with diffs and recommendations
+3. **Resolution**: `upstream_resolve_batch` applies ours/theirs path policies to every changed file, not only conflicts, so files upstream adds under an `ours` path are removed. Resolving by `category` touches only conflicts, so files in that category that merged cleanly keep your changes. Then work through manual conflicts one by one with diffs and recommendations
 4. **Verification**: run the configured gates (or typecheck and lint)
 5. **Complete**: commits tracked files only (`git add -u`) on the merge branch and stops. It merges into another branch only when you pass `merge_to`; it no longer merges into `main` by default.
 

@@ -42,7 +42,7 @@ Work through conflicts systematically:
    - `always_theirs` / `theirs` paths → take the upstream version
    - `always_ours` / `ours` paths → keep the HEAD version; files upstream added under these paths are removed
    
-2. **Resolve by category**: For each remaining category, discuss with the user:
+2. **Resolve by category**: For each remaining category, discuss with the user. `upstream_resolve_batch` with `category` resolves only that category's conflicts; files that merged cleanly keep both sides' changes.
    - Show the conflict using `upstream_diff_file`
    - Explain what upstream changed and what the user has customized
    - Recommend a strategy with reasoning
