@@ -70,12 +70,45 @@ export interface UpstreamPolicies {
   manual_review: string[];
 }
 
+/** Per-path merge rule, as written in a hand-maintained .upstream/config.json. */
+export interface UpstreamPathRule {
+  path: string;
+  policy: "ours" | "theirs" | "manual-review";
+  why?: string;
+}
+
+/**
+ * A verification gate. A plain string passes when the command exits 0. The
+ * object form can also require empty stdout or a substring in stdout+stderr.
+ */
+export type UpstreamVerifyCommand =
+  | string
+  | { command: string; expect_empty?: boolean; expect_output?: string };
+
 export interface UpstreamConfig {
+  /** Git remote name. Defaults to "upstream" when the file omits it. */
   remote: string;
+  /** Upstream branch. Defaults to "main" when the file omits it. */
   branch: string;
   policies: UpstreamPolicies;
   categories: Record<string, string[]>;
   reTimestampMigrations?: boolean;
+  /** Per-path rules; merged with `policies` when deciding a file's policy. */
+  paths?: UpstreamPathRule[];
+  /**
+   * Last-synced upstream commit. Needed when upstream rewrote its history so
+   * `git merge-base` no longer finds the previous sync point.
+   */
+  base?: string;
+  /** Verification gates run by upstream_verify. */
+  verify?: UpstreamVerifyCommand[];
+  /** Alias of `verify`, used when `verify` is absent. */
+  afterMerge?: UpstreamVerifyCommand[];
+  verify_timeout_ms?: number;
+  /** Directory holding SQL migrations. Defaults to "supabase/migrations". */
+  migrationsDir?: string;
+  /** Unknown keys (e.g. `_comment`) are kept as-is. */
+  [key: string]: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +238,14 @@ export interface MergeState {
   allChangedFiles: string[];
   resolved: Record<string, true>;
   status: "in_progress" | "no_conflicts";
+  /** Upstream commit being merged. */
+  upstreamSha?: string;
+  /** Merge base used for the three-way merge. */
+  base?: string;
+  baseSource?: "config" | "argument" | "merge-base";
+  /** False when the merge ran in place on an existing branch. Absent in old states means true. */
+  createdBranch?: boolean;
+  strategy?: "merge";
 }
 
 // ---------------------------------------------------------------------------

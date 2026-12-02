@@ -1,0 +1,377 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import {
+  upstreamTools,
+  loadConfig,
+  loadMergeState,
+  getEffectivePolicies,
+  getPolicyForFile,
+  resolveBase,
+} from "../src/lib/upstream-tools.js";
+import { getZedSuperDevDir } from "../src/lib/settings.js";
+import type { ToolResult } from "../src/types.js";
+
+// Keep the developer's global git config (hooks, signing, aliases) out of the fixtures.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+
+function g(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  g(dir, "init", "-q", "-b", "main");
+  configureRepo(dir);
+}
+
+function configureRepo(dir: string): void {
+  g(dir, "config", "user.name", "Test");
+  g(dir, "config", "user.email", "test@example.com");
+  g(dir, "config", "commit.gpgsign", "false");
+}
+
+function commitFiles(dir: string, files: Record<string, string | null>, message: string): string {
+  for (const [path, content] of Object.entries(files)) {
+    const abs = join(dir, path);
+    if (content === null) {
+      unlinkSync(abs);
+    } else {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+    }
+  }
+  g(dir, "add", "-A");
+  g(dir, "commit", "-q", "-m", message);
+  return g(dir, "rev-parse", "HEAD");
+}
+
+function text(result: ToolResult): string {
+  return result.content.map((c) => c.text).join("\n");
+}
+
+async function call(name: string, args: Record<string, unknown>, projectRoot: string): Promise<ToolResult> {
+  const tool = upstreamTools.find((t) => t.name === name);
+  assert.ok(tool, `tool ${name} exists`);
+  return tool.handler(args, { projectRoot });
+}
+
+function tempDir(): { root: string; cleanup: () => void } {
+  const root = mkdtempSync(join(tmpdir(), "super-dev-upstream-merge-"));
+  return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const runbyShapedConfig = {
+  _comment: ["Hand-written merge policy.", "Kept verbatim by the tool."],
+  paths: [
+    { path: "apps/web/supabase/migrations/**", policy: "ours", why: "Migrations describe our database." },
+    { path: "apps/web/supabase/schemas/**", policy: "manual-review", why: "Column-scoped grants." },
+    { path: "apps/web/supabase/seed.sql", policy: "ours", why: "Demo data." },
+    { path: "pnpm-workspace.yaml", policy: "manual-review", why: "Keep catalog entries." },
+  ],
+  afterMerge: ["pnpm --filter web run supabase:db:diff  # must output nothing"],
+};
+
+interface RewrittenFixture {
+  fork: string;
+  /** Upstream commit equivalent to the one the fork last merged, on the rewritten history. */
+  rewrittenBase: string;
+  /** The only new upstream commit after the rewrite. */
+  upstreamTip: string;
+  forkMain: string;
+  cleanup: () => void;
+}
+
+/**
+ * Upstream has A-B; the fork cloned at B and diverged. Upstream then recreates
+ * its history as A'-B' (same trees, new SHAs) and adds C. The fork records
+ * B' as `base` in a committed .upstream/config.json.
+ */
+function buildRewrittenFixture(): RewrittenFixture {
+  const { root, cleanup } = tempDir();
+  const up = join(root, "up");
+  const fork = join(root, "fork");
+
+  initRepo(up);
+  const a = commitFiles(up, { "shared.txt": "line1\nline2\nline3\n", "a.txt": "a\n" }, "A");
+  const b = commitFiles(up, { "b.txt": "b\n" }, "B");
+
+  g(root, "clone", "-q", "-o", "upstream", up, fork);
+  configureRepo(fork);
+  commitFiles(fork, { "shared.txt": "line1-fork\nline2\nline3\n", "fork.txt": "fork\n" }, "fork change");
+
+  // Rewrite upstream history: same trees, different commits.
+  g(up, "checkout", "-q", "--orphan", "rewritten", a);
+  g(up, "commit", "-q", "-m", "A (rewritten)");
+  g(up, "checkout", "-q", b, "--", ".");
+  g(up, "commit", "-q", "-m", "B (rewritten)");
+  const rewrittenBase = g(up, "rev-parse", "HEAD");
+  assert.notEqual(rewrittenBase, b);
+  assert.equal(g(up, "rev-parse", `${rewrittenBase}^{tree}`), g(up, "rev-parse", `${b}^{tree}`));
+  const upstreamTip = commitFiles(
+    up,
+    {
+      "shared.txt": "line1-up\nline2\nline3\n",
+      "newfile.txt": "new\n",
+      "migrations/20990101000000_upstream.sql": "select 1;\n",
+    },
+    "C",
+  );
+  g(up, "checkout", "-q", "-B", "main");
+
+  const forkMain = commitFiles(
+    fork,
+    {
+      ".upstream/config.json":
+        JSON.stringify(
+          {
+            _comment: ["fixture"],
+            base: rewrittenBase,
+            paths: [{ path: "migrations/**", policy: "ours", why: "our migrations" }],
+          },
+          null,
+          2,
+        ) + "\n",
+    },
+    "add upstream config",
+  );
+
+  return { fork, rewrittenBase, upstreamTip, forkMain, cleanup };
+}
+
+test("loadConfig normalizes a hand-written runby-shaped .upstream/config.json", () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify(runbyShapedConfig, null, 2));
+
+    const config = loadConfig(root);
+    assert.ok(config);
+    assert.equal(config.remote, "upstream");
+    assert.equal(config.branch, "main");
+    assert.deepEqual(config.categories, {});
+    assert.deepEqual(config._comment, runbyShapedConfig._comment);
+    assert.deepEqual(config.afterMerge, runbyShapedConfig.afterMerge);
+
+    const policies = getEffectivePolicies(config);
+    assert.deepEqual(policies.always_ours, ["apps/web/supabase/migrations/**", "apps/web/supabase/seed.sql"]);
+    assert.deepEqual(policies.always_theirs, []);
+    assert.deepEqual(policies.manual_review, ["apps/web/supabase/schemas/**", "pnpm-workspace.yaml"]);
+
+    assert.equal(getPolicyForFile("apps/web/supabase/migrations/2026_x.sql", config), "ours");
+    assert.equal(getPolicyForFile("apps/web/supabase/schemas/03-accounts.sql", config), "manual");
+    assert.equal(getPolicyForFile("apps/web/app/page.tsx", config), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("init with remote_url preserves hand-written keys and does not shadow .upstream/config.json", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    initRepo(root);
+    mkdirSync(join(root, ".upstream"));
+    const configPath = join(root, ".upstream", "config.json");
+    writeFileSync(configPath, JSON.stringify(runbyShapedConfig, null, 2) + "\n");
+
+    const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
+    assert.equal(result.isError, undefined, text(result));
+
+    const saved = JSON.parse(readFileSync(configPath, "utf-8"));
+    assert.deepEqual(saved._comment, runbyShapedConfig._comment);
+    assert.deepEqual(saved.paths, runbyShapedConfig.paths);
+    assert.deepEqual(saved.afterMerge, runbyShapedConfig.afterMerge);
+    assert.equal(saved.remote, "upstream");
+    assert.equal(saved.branch, "main");
+    assert.equal("policies" in saved, false, "policies were not passed, so none are written");
+    assert.equal("categories" in saved, false);
+
+    assert.equal(existsSync(join(getZedSuperDevDir(root), "config.json")), false);
+    assert.equal(g(root, "remote", "get-url", "upstream"), "https://example.com/kit.git");
+  } finally {
+    cleanup();
+  }
+});
+
+test("an option-like remote name is rejected with the config file named", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify({ remote: "--upload-pack=x" }));
+
+    const result = await call("upstream_status", { verbose: false }, root);
+    assert.equal(result.isError, true);
+    assert.match(text(result), /\.upstream[/\\]config\.json/);
+    assert.match(text(result), /remote/);
+    assert.doesNotMatch(text(result), /undefined/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("rewritten upstream history: recorded base gives a real two-parent merge of only new commits", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    // HEAD and upstream/main share no history; only the recorded base makes this work.
+    const status = await call("upstream_status", { verbose: true }, fx.fork);
+    assert.equal(status.isError, undefined, text(status));
+    assert.match(text(status), /Commits behind: 1\n/);
+    assert.match(text(status), /recorded base from config/);
+
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.equal(g(fx.fork, "branch", "--show-current"), "sync");
+
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.deepEqual(state.conflicts, ["shared.txt"]);
+    assert.equal(state.upstreamSha, fx.upstreamTip);
+    assert.equal(state.base, fx.rewrittenBase);
+    assert.equal(state.baseSource, "config");
+    assert.equal(state.createdBranch, true);
+    assert.ok(state.allChangedFiles.includes("newfile.txt"));
+    assert.equal(state.allChangedFiles.includes("fork.txt"), false, "fork-only files are not upstream changes");
+
+    // Conflict stages exist, so --ours/--theirs work like a normal merge.
+    g(fx.fork, "checkout", "--theirs", "--", "shared.txt");
+    assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-up\nline2\nline3\n");
+    g(fx.fork, "checkout", "--ours", "--", "shared.txt");
+    assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-fork\nline2\nline3\n");
+    assert.match(g(fx.fork, "status"), /All conflicts fixed but you are still merging|You have unmerged paths/);
+
+    const resolved = await call(
+      "upstream_resolve_file",
+      { file: "shared.txt", strategy: "manual", manual_content: "line1-both\nline2\nline3\n" },
+      fx.fork,
+    );
+    assert.equal(resolved.isError, undefined, text(resolved));
+
+    const done = await call("upstream_complete", { message: "chore: sync upstream" }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+
+    const parents = g(fx.fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
+    assert.equal(parents.length, 3, "merge commit has two parents");
+    assert.equal(parents[1], fx.forkMain);
+    assert.equal(parents[2], fx.upstreamTip);
+    assert.equal(g(fx.fork, "branch", "--show-current"), "sync", "complete stays on the merge branch");
+    assert.equal(g(fx.fork, "rev-parse", "main"), fx.forkMain, "main is untouched");
+    assert.equal(loadMergeState(fx.fork), null);
+
+    // The recorded base is now stale: merge-base takes over.
+    const config = loadConfig(fx.fork);
+    assert.ok(config);
+    const base = await resolveBase(config, fx.fork);
+    assert.equal(base.source, "merge-base");
+    assert.equal(base.sha, fx.upstreamTip);
+
+    const after = await call("upstream_status", {}, fx.fork);
+    assert.match(text(after), /Commits behind: 0\n/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("resolve_batch ours removes an upstream-added, non-conflicted file under an ours path", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const mergeBranch = g(fx.fork, "branch", "--show-current");
+    assert.match(mergeBranch, /^upstream-merge-/);
+
+    const migration = "migrations/20990101000000_upstream.sql";
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.ok(state.allChangedFiles.includes(migration));
+    assert.equal(state.conflicts.includes(migration), false);
+
+    const batch = await call("upstream_resolve_batch", { strategy: "ours" }, fx.fork);
+    assert.equal(batch.isError, undefined, text(batch));
+    assert.match(text(batch), /20990101000000_upstream\.sql \(removed\)/);
+    assert.equal(existsSync(join(fx.fork, migration)), false);
+    assert.equal(g(fx.fork, "ls-files", "--", "migrations"), "");
+
+    // Abort returns to main and deletes the branch the tool created.
+    const aborted = await call("upstream_abort", {}, fx.fork);
+    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+    assert.equal(g(fx.fork, "branch", "--list", mergeBranch), "");
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("untracked files neither block start_merge nor get committed; messages are literal", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    const up = join(root, "up");
+    const fork = join(root, "fork");
+    initRepo(up);
+    commitFiles(up, { "base.txt": "base\n" }, "initial");
+    g(root, "clone", "-q", "-o", "upstream", up, fork);
+    configureRepo(fork);
+    // An empty committed config: remote and branch fall back to upstream/main.
+    const forkMain = commitFiles(fork, { ".upstream/config.json": "{}\n", "mine.txt": "mine\n" }, "fork");
+    const upstreamTip = commitFiles(up, { "up.txt": "up\n" }, "upstream change");
+
+    writeFileSync(join(fork, "scratch.txt"), "do not commit me\n");
+
+    const started = await call("upstream_status", { start_merge: true }, fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.match(text(started), /git merge-base/);
+    const mergeBranch = g(fork, "branch", "--show-current");
+
+    const message = 'chore: merge $HOME `echo pwned` "quoted" \'single\'';
+    const done = await call("upstream_complete", { message }, fork);
+    assert.equal(done.isError, undefined, text(done));
+
+    assert.equal(g(fork, "log", "-1", "--format=%B"), message);
+    const parents = g(fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
+    assert.deepEqual(parents.slice(1), [forkMain, upstreamTip]);
+    assert.equal(g(fork, "ls-files", "--", "scratch.txt"), "");
+    assert.equal(readFileSync(join(fork, "scratch.txt"), "utf-8"), "do not commit me\n");
+    assert.equal(g(fork, "branch", "--show-current"), mergeBranch);
+    assert.equal(g(fork, "rev-parse", "main"), forkMain);
+  } finally {
+    cleanup();
+  }
+});
+
+test("verify runs config gates and enforces expect_empty / expect_output", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(
+      join(root, ".upstream", "config.json"),
+      JSON.stringify({
+        verify: [
+          { command: "echo drift", expect_empty: true },
+          { command: "echo 'Result: PASS'", expect_output: "Result: PASS" },
+          { command: "echo nope", expect_output: "Result: PASS" },
+          "true",
+        ],
+      }),
+    );
+
+    const result = await call("upstream_verify", {}, root);
+    const out = text(result);
+    assert.match(out, /`echo drift`\n\n❌ FAILED \(expected empty output\)/);
+    assert.match(out, /`echo nope`\n\n❌ FAILED \(expected output to contain "Result: PASS"\)/);
+    assert.equal(out.match(/✅ PASSED/g)?.length, 2);
+    assert.match(out, /❌ Some checks failed\./);
+  } finally {
+    cleanup();
+  }
+});
+
+test("strategy no longer offers rebase", () => {
+  const status = upstreamTools.find((t) => t.name === "upstream_status");
+  assert.ok(status);
+  const strategy = status.schema.strategy as unknown as { unwrap: () => { options: string[] } };
+  assert.deepEqual(strategy.unwrap().options, ["merge"]);
+});

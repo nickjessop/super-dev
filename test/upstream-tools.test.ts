@@ -224,21 +224,22 @@ test("saveConfig preserves existing .super-dev/config.json if already in use", (
   }
 });
 
-test("saveConfig synchronizes to .upstream/config.json if legacy .upstream/ directory exists", () => {
+test("saveConfig writes only to .upstream/config.json when the .upstream/ directory exists", () => {
   const { root, cleanup } = createTempProject();
   try {
     const upstreamDir = join(root, ".upstream");
     mkdirSync(upstreamDir, { recursive: true });
 
-    saveConfig(root, mockConfig);
+    const written = saveConfig(root, mockConfig);
+    assert.equal(written, join(".upstream", "config.json"));
 
-    // Should be in .zed/super-dev/config.json
-    const superDevConfig = loadSuperDevConfig(root);
-    assert.deepEqual(superDevConfig.upstream, mockConfig);
+    // The committed file is the source of truth
+    const sharedContent = JSON.parse(readFileSync(join(upstreamDir, "config.json"), "utf-8"));
+    assert.deepEqual(sharedContent, mockConfig);
 
-    // And synced in .upstream/config.json
-    const legacyContent = JSON.parse(readFileSync(join(upstreamDir, "config.json"), "utf-8"));
-    assert.deepEqual(legacyContent, mockConfig);
+    // No shadowing upstream key in .zed/super-dev/config.json
+    assert.equal(loadSuperDevConfig(root).upstream, undefined);
+    assert.equal(existsSync(join(getZedSuperDevDir(root), "config.json")), false);
   } finally {
     cleanup();
   }
