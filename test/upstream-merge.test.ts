@@ -488,3 +488,52 @@ test("complete refuses to report success after the merge was aborted outside the
     fx.cleanup();
   }
 });
+
+test("abort after a recorded-base merge with conflicts restores the fork exactly", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.equal(loadMergeState(fx.fork)?.baseSource, "config");
+    assert.match(g(fx.fork, "ls-files", "-u"), /shared\.txt/, "conflict stages exist");
+    assert.ok(existsSync(join(fx.fork, ".git", "MERGE_HEAD")));
+
+    const aborted = await call("upstream_abort", {}, fx.fork);
+    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.match(text(aborted), /^Merge aborted\./);
+
+    assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+    assert.equal(g(fx.fork, "branch", "--list", "sync"), "");
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
+    assert.equal(g(fx.fork, "ls-files", "-u"), "");
+    // Only the tool's own untracked .upstream/.gitignore remains.
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
+    assert.equal(existsSync(join(fx.fork, ".git", "MERGE_HEAD")), false);
+    assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-fork\nline2\nline3\n");
+    assert.equal(existsSync(join(fx.fork, "newfile.txt")), false);
+    assert.equal(loadMergeState(fx.fork), null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("abort still cleans up a recorded-base merge whose MERGE_HEAD went missing", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    unlinkSync(join(fx.fork, ".git", "MERGE_HEAD"));
+    assert.match(g(fx.fork, "ls-files", "-u"), /shared\.txt/);
+
+    const aborted = await call("upstream_abort", {}, fx.fork);
+    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.match(text(aborted), /git reset --merge/);
+    assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
+    assert.equal(g(fx.fork, "ls-files", "-u"), "");
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
+    assert.equal(g(fx.fork, "branch", "--list", "upstream-merge-*"), "");
+  } finally {
+    fx.cleanup();
+  }
+});

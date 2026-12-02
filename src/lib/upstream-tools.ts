@@ -1170,12 +1170,21 @@ async function startMerge(
     }
 
     if (explicitBase) {
-      writeFileSync(await getGitPath("MERGE_HEAD", projectRoot), `${upstreamSha}\n`);
-      writeFileSync(await getGitPath("MERGE_MODE", projectRoot), "no-ff");
-      writeFileSync(
-        await getGitPath("MERGE_MSG", projectRoot),
-        `Merge ${upstreamRef} (${short(upstreamSha)}) using base ${short(resolved.sha)}\n`,
-      );
+      try {
+        writeFileSync(await getGitPath("MERGE_HEAD", projectRoot), `${upstreamSha}\n`);
+        writeFileSync(await getGitPath("MERGE_MODE", projectRoot), "no-ff");
+        writeFileSync(
+          await getGitPath("MERGE_MSG", projectRoot),
+          `Merge ${upstreamRef} (${short(upstreamSha)}) using base ${short(resolved.sha)}\n`,
+        );
+      } catch (e: unknown) {
+        // Without MERGE_HEAD, `git merge --abort` would refuse to clear the
+        // conflict stages merge-recursive left, so undo the start now.
+        await rollbackMergeStart(projectRoot, previousBranch, mergeBranch, createdBranch);
+        return err(
+          `Could not record the merge in progress (${e instanceof Error ? e.message : String(e)}). Repository was restored to ${previousBranch}.`,
+        );
+      }
     }
 
     // Handle sync-time re-timestamping of upstream migrations
@@ -1957,7 +1966,12 @@ async function upstreamAbort(
     const aborted = await runGit(["merge", "--abort"], projectRoot);
 
     let output = `Merge aborted.\n`;
-    if (aborted.code !== 0) {
+    if (aborted.code !== 0 && state && (await listConflicts(projectRoot)).length > 0) {
+      // Conflict stages without MERGE_HEAD (e.g. it was deleted by hand): the
+      // tree was clean when the merge started, so resetting it is safe.
+      await runGit(["reset", "--merge"], projectRoot);
+      output = `Merge aborted (git had no MERGE_HEAD; cleared the conflicts with git reset --merge).\n`;
+    } else if (aborted.code !== 0) {
       output = `No merge in progress in git (${aborted.stderr.trim() || "merge --abort failed"}). Cleaned up tool state.\n`;
     }
 
