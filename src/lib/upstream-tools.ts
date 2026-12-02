@@ -1887,6 +1887,21 @@ async function upstreamComplete(
     }
 
     const [sha, ...parents] = (await git(["rev-list", "--parents", "-n", "1", "HEAD"], projectRoot)).split(" ");
+
+    if (commit.code !== 0) {
+      // Nothing was committed now. Success only if HEAD already is this merge;
+      // otherwise the merge was aborted or reset outside the tool.
+      const headIsThisMerge =
+        parents.length > 1 && (state.upstreamSha === undefined || parents[1] === state.upstreamSha);
+      if (!headIsThisMerge) {
+        return err(
+          `No merge is in progress in git and HEAD (${short(sha)}) is not a merge of ` +
+            `${state.upstreamSha ? short(state.upstreamSha) : `${state.remote}/${state.remoteBranch}`}. ` +
+            `The merge was probably aborted or reset outside the tool. Nothing was committed. ` +
+            `Run upstream_abort to clear the tool state, then start the merge again.`,
+        );
+      }
+    }
     removeMergeState(projectRoot);
 
     const mergeBranch = state.branch;

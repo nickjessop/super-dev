@@ -461,3 +461,30 @@ test("re-timestamping renames upstream-added migrations but leaves untracked loc
     fx.cleanup();
   }
 });
+
+test("complete refuses to report success after the merge was aborted outside the tool", async () => {
+  const fx = buildForkPair({ "base.txt": "base\n" });
+  try {
+    const forkMain = commitFiles(fx.fork, { ".upstream/config.json": "{}\n", "mine.txt": "mine\n" }, "fork");
+    const upstreamTip = commitFiles(fx.up, { "up.txt": "up\n" }, "upstream");
+
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "main" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    g(fx.fork, "merge", "--abort");
+
+    const refused = await call("upstream_complete", {}, fx.fork);
+    assert.equal(refused.isError, true, text(refused));
+    assert.match(text(refused), /aborted or reset outside the tool/);
+    assert.ok(loadMergeState(fx.fork), "tool state is kept so upstream_abort can clean up");
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), forkMain);
+
+    // A merge the user committed by hand is still recognised as done.
+    g(fx.fork, "merge", "--no-ff", "--no-edit", "upstream/main");
+    const done = await call("upstream_complete", {}, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+    assert.match(text(done), new RegExp(`Parents: ${forkMain} ${upstreamTip}`));
+    assert.equal(loadMergeState(fx.fork), null);
+  } finally {
+    fx.cleanup();
+  }
+});
