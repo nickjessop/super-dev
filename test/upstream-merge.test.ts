@@ -462,6 +462,38 @@ test("re-timestamping renames upstream-added migrations but leaves untracked loc
   }
 });
 
+test("re-timestamping catches an upstream migration that git would detect as a rename", async () => {
+  const body = "create table a (id int);\ncreate table b (id int);\ncreate table c (id int);\ncreate table d (id int);\n";
+  const fx = buildForkPair({ "migrations/20000101000000_init.sql": body });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json": JSON.stringify({ migrationsDir: "migrations" }) + "\n",
+        "migrations/20300101000000_local.sql": "select 'local';\n",
+      },
+      "fork",
+    );
+    commitFiles(
+      fx.up,
+      {
+        "migrations/20000101000000_init.sql": null,
+        "migrations/20200101000000_init.sql": body + "create table e (id int);\n",
+      },
+      "upstream renames init",
+    );
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+
+    const added = g(fx.fork, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", "--", "migrations");
+    assert.deepEqual(added.split("\n"), ["migrations/20300101000001_init.sql"]);
+    assert.equal(existsSync(join(fx.fork, "migrations/20200101000000_init.sql")), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test("complete refuses to report success after the merge was aborted outside the tool", async () => {
   const fx = buildForkPair({ "base.txt": "base\n" });
   try {

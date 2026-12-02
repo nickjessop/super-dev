@@ -740,10 +740,12 @@ async function handleReTimestampMigrations(
 
   // Incoming = migrations the merge staged as new. Untracked local files on
   // disk are not upstream's and must never be renamed or staged here.
+  // --no-renames: an upstream rename or delete-plus-add pair would otherwise
+  // show as R and be skipped by --diff-filter=A.
   let addedByMerge: string[] = [];
   try {
     addedByMerge = await gitPaths(
-      ["diff", "--cached", "--name-only", "-z", "--diff-filter=A", "HEAD", "--", migrationsDir],
+      ["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", "--", migrationsDir],
       projectRoot,
     );
   } catch {
