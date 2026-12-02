@@ -449,11 +449,10 @@ function matchesGlob(filePath: string, pattern: string): boolean {
     } else if (pattern[i] === "?") {
       regexStr += "[^/]";
       i++;
-    } else if (pattern[i] === ".") {
-      regexStr += "\\.";
-      i++;
     } else {
-      regexStr += pattern[i];
+      // Everything except the glob tokens above is literal: escape regex
+      // metacharacters so paths like `app/[locale]/(user)/a+b.ts` match as-is.
+      regexStr += pattern[i].replace(/[.+^${}()|[\]\\]/g, "\\$&");
       i++;
     }
   }
@@ -2014,6 +2013,7 @@ export const upstreamTools: ToolDef[] = [
 ];
 
 export {
+  matchesGlob,
   loadConfig,
   saveConfig,
   normalizeConfig,

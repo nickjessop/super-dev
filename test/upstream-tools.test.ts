@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  matchesGlob,
   loadConfig,
   saveConfig,
   loadMergeState,
@@ -421,4 +422,24 @@ test("removeMergeState and clearMergeState clean up all merge state locations", 
   } finally {
     cleanup();
   }
+});
+
+test("matchesGlob treats regex metacharacters in patterns as literals", () => {
+  assert.equal(matchesGlob("apps/web/app/[locale]/auth/x/page.tsx", "apps/web/app/[locale]/auth/**"), true);
+  assert.equal(matchesGlob("apps/web/app/l/auth/x/page.tsx", "apps/web/app/[locale]/auth/**"), false);
+  assert.equal(matchesGlob("app/(user)/page.tsx", "app/(user)/*.tsx"), true);
+  assert.equal(matchesGlob("app/user/page.tsx", "app/(user)/*.tsx"), false);
+  assert.equal(matchesGlob("src/a+b.ts", "src/a+b.ts"), true);
+  assert.equal(matchesGlob("src/aab.ts", "src/a+b.ts"), false);
+  assert.equal(matchesGlob("x/{a}|$^.ts", "x/{a}|$^.ts"), true);
+  assert.equal(matchesGlob("x\\y.ts", "x\\y.ts"), true);
+});
+
+test("matchesGlob keeps glob tokens working", () => {
+  assert.equal(matchesGlob("a/b/c.sql", "a/**/*.sql"), true);
+  assert.equal(matchesGlob("a/c.sql", "a/**/*.sql"), true);
+  assert.equal(matchesGlob("a/b/c.sql", "a/*.sql"), false);
+  assert.equal(matchesGlob("a/bc.ts", "a/b?.ts"), true);
+  assert.equal(matchesGlob("a/bcd.ts", "a/b?.ts"), false);
+  assert.equal(matchesGlob("aXsql", "a.sql"), false);
 });
