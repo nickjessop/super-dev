@@ -1,0 +1,893 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import {
+  upstreamTools,
+  loadConfig,
+  loadMergeState,
+  getEffectivePolicies,
+  getPolicyForFile,
+  resolveBase,
+  validateConfig,
+  normalizeConfig,
+} from "../src/lib/upstream-tools.js";
+import { getZedSuperDevDir } from "../src/lib/settings.js";
+import type { ToolResult } from "../src/types.js";
+
+// Keep the developer's global git config (hooks, signing, aliases) out of the fixtures.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+
+function g(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  g(dir, "init", "-q", "-b", "main");
+  configureRepo(dir);
+}
+
+function configureRepo(dir: string): void {
+  g(dir, "config", "user.name", "Test");
+  g(dir, "config", "user.email", "test@example.com");
+  g(dir, "config", "commit.gpgsign", "false");
+}
+
+function commitFiles(dir: string, files: Record<string, string | null>, message: string): string {
+  for (const [path, content] of Object.entries(files)) {
+    const abs = join(dir, path);
+    if (content === null) {
+      unlinkSync(abs);
+    } else {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+    }
+  }
+  g(dir, "add", "-A");
+  g(dir, "commit", "-q", "-m", message);
+  return g(dir, "rev-parse", "HEAD");
+}
+
+function text(result: ToolResult): string {
+  return result.content.map((c) => c.text).join("\n");
+}
+
+async function call(name: string, args: Record<string, unknown>, projectRoot: string): Promise<ToolResult> {
+  const tool = upstreamTools.find((t) => t.name === name);
+  assert.ok(tool, `tool ${name} exists`);
+  return tool.handler(args, { projectRoot });
+}
+
+function tempDir(): { root: string; cleanup: () => void } {
+  const root = mkdtempSync(join(tmpdir(), "super-dev-upstream-merge-"));
+  return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const handWrittenConfig = {
+  _comment: ["Hand-written merge policy.", "Kept verbatim by the tool."],
+  paths: [
+    { path: "db/migrations/**", policy: "ours", why: "Migrations describe our database." },
+    { path: "db/schema/**", policy: "manual-review", why: "Our grants differ from upstream." },
+    { path: "db/seed.sql", policy: "ours", why: "Demo data." },
+    { path: "package.json", policy: "manual-review", why: "Keep our dependency pins." },
+  ],
+  verify: ["npm run typecheck", { command: "npm run db:diff", expect_empty: true }],
+};
+
+interface RewrittenFixture {
+  fork: string;
+  /** Upstream commit equivalent to the one the fork last merged, on the rewritten history. */
+  rewrittenBase: string;
+  /** The only new upstream commit after the rewrite. */
+  upstreamTip: string;
+  forkMain: string;
+  cleanup: () => void;
+}
+
+/**
+ * Upstream has A-B; the fork cloned at B and diverged. Upstream then recreates
+ * its history as A'-B' (same trees, new SHAs) and adds C. The fork records
+ * B' as `base` in a committed .upstream/config.json.
+ */
+function buildRewrittenFixture(): RewrittenFixture {
+  const { root, cleanup } = tempDir();
+  const up = join(root, "up");
+  const fork = join(root, "fork");
+
+  initRepo(up);
+  const a = commitFiles(up, { "shared.txt": "line1\nline2\nline3\n", "a.txt": "a\n" }, "A");
+  const b = commitFiles(up, { "b.txt": "b\n" }, "B");
+
+  g(root, "clone", "-q", "-o", "upstream", up, fork);
+  configureRepo(fork);
+  commitFiles(fork, { "shared.txt": "line1-fork\nline2\nline3\n", "fork.txt": "fork\n" }, "fork change");
+
+  // Rewrite upstream history: same trees, different commits.
+  g(up, "checkout", "-q", "--orphan", "rewritten", a);
+  g(up, "commit", "-q", "-m", "A (rewritten)");
+  g(up, "checkout", "-q", b, "--", ".");
+  g(up, "commit", "-q", "-m", "B (rewritten)");
+  const rewrittenBase = g(up, "rev-parse", "HEAD");
+  assert.notEqual(rewrittenBase, b);
+  assert.equal(g(up, "rev-parse", `${rewrittenBase}^{tree}`), g(up, "rev-parse", `${b}^{tree}`));
+  const upstreamTip = commitFiles(
+    up,
+    {
+      "shared.txt": "line1-up\nline2\nline3\n",
+      "newfile.txt": "new\n",
+      "migrations/20990101000000_upstream.sql": "select 1;\n",
+    },
+    "C",
+  );
+  g(up, "checkout", "-q", "-B", "main");
+
+  const forkMain = commitFiles(
+    fork,
+    {
+      ".upstream/config.json":
+        JSON.stringify(
+          {
+            _comment: ["fixture"],
+            base: rewrittenBase,
+            paths: [{ path: "migrations/**", policy: "ours", why: "our migrations" }],
+          },
+          null,
+          2,
+        ) + "\n",
+    },
+    "add upstream config",
+  );
+
+  return { fork, rewrittenBase, upstreamTip, forkMain, cleanup };
+}
+
+test("loadConfig normalizes a hand-written config with path rules", () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify(handWrittenConfig, null, 2));
+
+    const config = loadConfig(root);
+    assert.ok(config);
+    assert.equal(config.remote, "upstream");
+    assert.equal(config.branch, "main");
+    assert.deepEqual(config.categories, {});
+    assert.deepEqual(config._comment, handWrittenConfig._comment);
+    assert.deepEqual(config.verify, handWrittenConfig.verify);
+
+    const policies = getEffectivePolicies(config);
+    assert.deepEqual(policies.always_ours, ["db/migrations/**", "db/seed.sql"]);
+    assert.deepEqual(policies.always_theirs, []);
+    assert.deepEqual(policies.manual_review, ["db/schema/**", "package.json"]);
+
+    assert.equal(getPolicyForFile("db/migrations/2026_x.sql", config), "ours");
+    assert.equal(getPolicyForFile("db/schema/03-accounts.sql", config), "manual");
+    assert.equal(getPolicyForFile("src/app/page.tsx", config), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadConfig still reads the legacy policies map alongside paths", () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(
+      join(root, ".upstream", "config.json"),
+      JSON.stringify({
+        policies: { always_ours: ["legacy/**"], always_theirs: ["vendor/**"], manual_review: [] },
+        paths: [{ path: "db/migrations/**", policy: "ours" }],
+      }),
+    );
+
+    const config = loadConfig(root);
+    assert.ok(config);
+    assert.equal(getPolicyForFile("legacy/x.ts", config), "ours");
+    assert.equal(getPolicyForFile("vendor/x.ts", config), "theirs");
+    assert.equal(getPolicyForFile("db/migrations/1.sql", config), "ours");
+  } finally {
+    cleanup();
+  }
+});
+
+test("init with remote_url preserves hand-written keys and does not shadow .upstream/config.json", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    initRepo(root);
+    mkdirSync(join(root, ".upstream"));
+    const configPath = join(root, ".upstream", "config.json");
+    writeFileSync(configPath, JSON.stringify(handWrittenConfig, null, 2) + "\n");
+
+    const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
+    assert.equal(result.isError, undefined, text(result));
+
+    const saved = JSON.parse(readFileSync(configPath, "utf-8"));
+    assert.deepEqual(saved._comment, handWrittenConfig._comment);
+    assert.deepEqual(saved.paths, handWrittenConfig.paths);
+    assert.deepEqual(saved.verify, handWrittenConfig.verify);
+    assert.equal(saved.remote, "upstream");
+    assert.equal(saved.branch, "main");
+    assert.equal("policies" in saved, false, "policies were not passed, so none are written");
+    assert.equal("categories" in saved, false);
+
+    assert.equal(existsSync(join(getZedSuperDevDir(root), "config.json")), false);
+    assert.equal(g(root, "remote", "get-url", "upstream"), "https://example.com/kit.git");
+  } finally {
+    cleanup();
+  }
+});
+
+test("an option-like remote name is rejected with the config file named", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify({ remote: "--upload-pack=x" }));
+
+    const result = await call("upstream_status", { verbose: false }, root);
+    assert.equal(result.isError, true);
+    assert.match(text(result), /\.upstream[/\\]config\.json/);
+    assert.match(text(result), /remote/);
+    assert.doesNotMatch(text(result), /undefined/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("rewritten upstream history: recorded base gives a real two-parent merge of only new commits", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    // HEAD and upstream/main share no history; only the recorded base makes this work.
+    const status = await call("upstream_status", { verbose: true }, fx.fork);
+    assert.equal(status.isError, undefined, text(status));
+    assert.match(text(status), /Commits behind: 1\n/);
+    assert.match(text(status), /recorded base from config/);
+
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.equal(g(fx.fork, "branch", "--show-current"), "sync");
+
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.deepEqual(state.conflicts, ["shared.txt"]);
+    assert.equal(state.upstreamSha, fx.upstreamTip);
+    assert.equal(state.base, fx.rewrittenBase);
+    assert.equal(state.baseSource, "config");
+    assert.equal(state.createdBranch, true);
+    assert.ok(state.allChangedFiles.includes("newfile.txt"));
+    assert.equal(state.allChangedFiles.includes("fork.txt"), false, "fork-only files are not upstream changes");
+
+    // Conflict stages exist, so --ours/--theirs work like a normal merge.
+    g(fx.fork, "checkout", "--theirs", "--", "shared.txt");
+    assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-up\nline2\nline3\n");
+    g(fx.fork, "checkout", "--ours", "--", "shared.txt");
+    assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-fork\nline2\nline3\n");
+    assert.match(g(fx.fork, "status"), /All conflicts fixed but you are still merging|You have unmerged paths/);
+
+    const resolved = await call(
+      "upstream_resolve_file",
+      { file: "shared.txt", strategy: "manual", manual_content: "line1-both\nline2\nline3\n" },
+      fx.fork,
+    );
+    assert.equal(resolved.isError, undefined, text(resolved));
+
+    const done = await call("upstream_complete", { message: "chore: sync upstream" }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+
+    const parents = g(fx.fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
+    assert.equal(parents.length, 3, "merge commit has two parents");
+    assert.equal(parents[1], fx.forkMain);
+    assert.equal(parents[2], fx.upstreamTip);
+    assert.equal(g(fx.fork, "branch", "--show-current"), "sync", "complete stays on the merge branch");
+    assert.equal(g(fx.fork, "rev-parse", "main"), fx.forkMain, "main is untouched");
+    assert.equal(loadMergeState(fx.fork), null);
+
+    // The recorded base is now stale: merge-base takes over.
+    const config = loadConfig(fx.fork);
+    assert.ok(config);
+    const base = await resolveBase(config, fx.fork);
+    assert.equal(base.source, "merge-base");
+    assert.equal(base.sha, fx.upstreamTip);
+
+    const after = await call("upstream_status", {}, fx.fork);
+    assert.match(text(after), /Commits behind: 0\n/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("resolve_batch ours removes an upstream-added, non-conflicted file under an ours path", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const mergeBranch = g(fx.fork, "branch", "--show-current");
+    assert.match(mergeBranch, /^upstream-merge-/);
+
+    const migration = "migrations/20990101000000_upstream.sql";
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.ok(state.allChangedFiles.includes(migration));
+    assert.equal(state.conflicts.includes(migration), false);
+
+    const batch = await call("upstream_resolve_batch", { strategy: "ours" }, fx.fork);
+    assert.equal(batch.isError, undefined, text(batch));
+    assert.match(text(batch), /20990101000000_upstream\.sql \(removed\)/);
+    assert.equal(existsSync(join(fx.fork, migration)), false);
+    assert.equal(g(fx.fork, "ls-files", "--", "migrations"), "");
+
+    // Abort returns to main and deletes the branch the tool created.
+    const aborted = await call("upstream_abort", {}, fx.fork);
+    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+    assert.equal(g(fx.fork, "branch", "--list", mergeBranch), "");
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("untracked files neither block start_merge nor get committed; messages are literal", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    const up = join(root, "up");
+    const fork = join(root, "fork");
+    initRepo(up);
+    commitFiles(up, { "base.txt": "base\n" }, "initial");
+    g(root, "clone", "-q", "-o", "upstream", up, fork);
+    configureRepo(fork);
+    // An empty committed config: remote and branch fall back to upstream/main.
+    const forkMain = commitFiles(fork, { ".upstream/config.json": "{}\n", "mine.txt": "mine\n" }, "fork");
+    const upstreamTip = commitFiles(up, { "up.txt": "up\n" }, "upstream change");
+
+    writeFileSync(join(fork, "scratch.txt"), "do not commit me\n");
+
+    const started = await call("upstream_status", { start_merge: true }, fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.match(text(started), /git merge-base/);
+    const mergeBranch = g(fork, "branch", "--show-current");
+
+    const message = 'chore: merge $HOME `echo pwned` "quoted" \'single\'';
+    const done = await call("upstream_complete", { message }, fork);
+    assert.equal(done.isError, undefined, text(done));
+
+    assert.equal(g(fork, "log", "-1", "--format=%B"), message);
+    const parents = g(fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
+    assert.deepEqual(parents.slice(1), [forkMain, upstreamTip]);
+    assert.equal(g(fork, "ls-files", "--", "scratch.txt"), "");
+    assert.equal(readFileSync(join(fork, "scratch.txt"), "utf-8"), "do not commit me\n");
+    assert.equal(g(fork, "branch", "--show-current"), mergeBranch);
+    assert.equal(g(fork, "rev-parse", "main"), forkMain);
+  } finally {
+    cleanup();
+  }
+});
+
+test("verify runs config gates and enforces expect_empty / expect_output", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(
+      join(root, ".upstream", "config.json"),
+      JSON.stringify({
+        verify: [
+          { command: "echo drift", expect_empty: true },
+          { command: "echo 'Result: PASS'", expect_output: "Result: PASS" },
+          { command: "echo nope", expect_output: "Result: PASS" },
+          "true",
+        ],
+      }),
+    );
+
+    const result = await call("upstream_verify", {}, root);
+    const out = text(result);
+    assert.match(out, /`echo drift`\n\n❌ FAILED \(expected empty output\)/);
+    assert.match(out, /`echo nope`\n\n❌ FAILED \(expected output to contain "Result: PASS"\)/);
+    assert.equal(out.match(/✅ PASSED/g)?.length, 2);
+    assert.match(out, /❌ Some checks failed\./);
+  } finally {
+    cleanup();
+  }
+});
+
+test("strategy no longer offers rebase", () => {
+  const status = upstreamTools.find((t) => t.name === "upstream_status");
+  assert.ok(status);
+  const strategy = status.schema.strategy as unknown as { unwrap: () => { options: string[] } };
+  assert.deepEqual(strategy.unwrap().options, ["merge"]);
+});
+
+/** Upstream and a fork cloned from it, both sharing `baseFiles`. */
+function buildForkPair(baseFiles: Record<string, string>): {
+  root: string;
+  up: string;
+  fork: string;
+  cleanup: () => void;
+} {
+  const { root, cleanup } = tempDir();
+  const up = join(root, "up");
+  const fork = join(root, "fork");
+  initRepo(up);
+  commitFiles(up, baseFiles, "initial");
+  g(root, "clone", "-q", "-o", "upstream", up, fork);
+  configureRepo(fork);
+  return { root, up, fork, cleanup };
+}
+
+test("resolve_batch by category only touches conflicts, not files that merged cleanly", async () => {
+  const fx = buildForkPair({
+    "a/package.json": "1\n2\n3\n4\n5\n",
+    "b/package.json": "x\n",
+  });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json": JSON.stringify({ categories: { dependencies: ["**/package.json"] } }) + "\n",
+        "a/package.json": "1-fork\n2\n3\n4\n5\n",
+        "b/package.json": "x-fork\n",
+      },
+      "fork",
+    );
+    commitFiles(fx.up, { "a/package.json": "1\n2\n3\n4\n5-up\n", "b/package.json": "x-up\n" }, "upstream");
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.deepEqual(state.conflicts, ["b/package.json"]);
+    assert.ok(state.allChangedFiles.includes("a/package.json"));
+
+    const batch = await call("upstream_resolve_batch", { strategy: "theirs", category: "dependencies" }, fx.fork);
+    assert.equal(batch.isError, undefined, text(batch));
+    assert.match(text(batch), /Files resolved: 1\n/);
+    assert.equal(readFileSync(join(fx.fork, "b/package.json"), "utf-8"), "x-up\n");
+    assert.equal(
+      readFileSync(join(fx.fork, "a/package.json"), "utf-8"),
+      "1-fork\n2\n3\n4\n5-up\n",
+      "the clean three-way merge keeps the fork's change",
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("re-timestamping renames upstream-added migrations but leaves untracked local ones alone", async () => {
+  const fx = buildForkPair({ "migrations/20000101000000_init.sql": "select 0;\n" });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json": JSON.stringify({ migrationsDir: "migrations" }) + "\n",
+        "migrations/20300101000000_local.sql": "select 'local';\n",
+      },
+      "fork",
+    );
+    commitFiles(fx.up, { "migrations/20200101000000_up.sql": "-- 20200101000000_up\nselect 1;\n" }, "upstream");
+    const wip = join(fx.fork, "migrations", "20250101000000_wip.sql");
+    writeFileSync(wip, "-- 20250101000000 work in progress\n");
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+
+    const staged = g(fx.fork, "diff", "--cached", "--name-only", "HEAD", "--", "migrations").split("\n");
+    assert.deepEqual(staged, ["migrations/20300101000001_up.sql"]);
+    assert.equal(
+      readFileSync(join(fx.fork, "migrations/20300101000001_up.sql"), "utf-8"),
+      "-- 20300101000001_up\nselect 1;\n",
+    );
+    assert.equal(readFileSync(wip, "utf-8"), "-- 20250101000000 work in progress\n");
+    assert.equal(g(fx.fork, "ls-files", "--", "migrations/20250101000000_wip.sql"), "");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("re-timestamping catches an upstream migration that git would detect as a rename", async () => {
+  const body = "create table a (id int);\ncreate table b (id int);\ncreate table c (id int);\ncreate table d (id int);\n";
+  const fx = buildForkPair({ "migrations/20000101000000_init.sql": body });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json": JSON.stringify({ migrationsDir: "migrations" }) + "\n",
+        "migrations/20300101000000_local.sql": "select 'local';\n",
+      },
+      "fork",
+    );
+    commitFiles(
+      fx.up,
+      {
+        "migrations/20000101000000_init.sql": null,
+        "migrations/20200101000000_init.sql": body + "create table e (id int);\n",
+      },
+      "upstream renames init",
+    );
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+
+    const added = g(fx.fork, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", "--", "migrations");
+    assert.deepEqual(added.split("\n"), ["migrations/20300101000001_init.sql"]);
+    assert.equal(existsSync(join(fx.fork, "migrations/20200101000000_init.sql")), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("resolve_batch ours restores the source of an upstream rename under an ours path", async () => {
+  const body = "create table a (id int);\ncreate table b (id int);\ncreate table c (id int);\ncreate table d (id int);\n";
+  const fx = buildForkPair({ "migrations/20000101000000_init.sql": body });
+  try {
+    commitFiles(
+      fx.fork,
+      {
+        ".upstream/config.json":
+          JSON.stringify({
+            reTimestampMigrations: false,
+            paths: [{ path: "migrations/**", policy: "ours", why: "our migrations" }],
+          }) + "\n",
+      },
+      "fork",
+    );
+    commitFiles(
+      fx.up,
+      {
+        "migrations/20000101000000_init.sql": null,
+        "migrations/20200101000000_init.sql": body + "create table e (id int);\n",
+      },
+      "upstream renames init",
+    );
+
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const state = loadMergeState(fx.fork);
+    assert.ok(state);
+    assert.ok(state.allChangedFiles.includes("migrations/20000101000000_init.sql"));
+
+    const batch = await call("upstream_resolve_batch", { strategy: "ours" }, fx.fork);
+    assert.equal(batch.isError, undefined, text(batch));
+    assert.equal(g(fx.fork, "ls-files", "--", "migrations"), "migrations/20000101000000_init.sql");
+    assert.equal(readFileSync(join(fx.fork, "migrations/20000101000000_init.sql"), "utf8"), body);
+    assert.equal(existsSync(join(fx.fork, "migrations/20200101000000_init.sql")), false);
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no", "--", "migrations"), "");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("complete refuses to report success after the merge was aborted outside the tool", async () => {
+  const fx = buildForkPair({ "base.txt": "base\n" });
+  try {
+    const forkMain = commitFiles(fx.fork, { ".upstream/config.json": "{}\n", "mine.txt": "mine\n" }, "fork");
+    const upstreamTip = commitFiles(fx.up, { "up.txt": "up\n" }, "upstream");
+
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "main" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    g(fx.fork, "merge", "--abort");
+
+    const refused = await call("upstream_complete", {}, fx.fork);
+    assert.equal(refused.isError, true, text(refused));
+    assert.match(text(refused), /aborted or reset outside the tool/);
+    assert.ok(loadMergeState(fx.fork), "tool state is kept so upstream_abort can clean up");
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), forkMain);
+
+    // A merge the user committed by hand is still recognised as done.
+    g(fx.fork, "merge", "--no-ff", "--no-edit", "upstream/main");
+    const done = await call("upstream_complete", {}, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+    assert.match(text(done), new RegExp(`Parents: ${forkMain} ${upstreamTip}`));
+    assert.equal(loadMergeState(fx.fork), null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("abort after a recorded-base merge with conflicts restores the fork exactly", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.equal(loadMergeState(fx.fork)?.baseSource, "config");
+    assert.match(g(fx.fork, "ls-files", "-u"), /shared\.txt/, "conflict stages exist");
+    assert.ok(existsSync(join(fx.fork, ".git", "MERGE_HEAD")));
+
+    const aborted = await call("upstream_abort", {}, fx.fork);
+    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.match(text(aborted), /^Merge aborted\./);
+
+    assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+    assert.equal(g(fx.fork, "branch", "--list", "sync"), "");
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
+    assert.equal(g(fx.fork, "ls-files", "-u"), "");
+    // Only the tool's own untracked .upstream/.gitignore remains.
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
+    assert.equal(existsSync(join(fx.fork, ".git", "MERGE_HEAD")), false);
+    assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-fork\nline2\nline3\n");
+    assert.equal(existsSync(join(fx.fork, "newfile.txt")), false);
+    assert.equal(loadMergeState(fx.fork), null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("abort still cleans up a recorded-base merge whose MERGE_HEAD went missing", async () => {
+  const fx = buildRewrittenFixture();
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    unlinkSync(join(fx.fork, ".git", "MERGE_HEAD"));
+    assert.match(g(fx.fork, "ls-files", "-u"), /shared\.txt/);
+
+    const aborted = await call("upstream_abort", {}, fx.fork);
+    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.match(text(aborted), /git reset --merge/);
+    assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
+    assert.equal(g(fx.fork, "ls-files", "-u"), "");
+    assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
+    assert.equal(g(fx.fork, "branch", "--list", "upstream-merge-*"), "");
+  } finally {
+    fx.cleanup();
+  }
+});
+// ---------------------------------------------------------------------------
+// Baseline gates and diff-artifact approval
+// ---------------------------------------------------------------------------
+
+/** A fork one upstream commit behind, with `upstream` as its committed config. */
+function buildGateFixture(upstream: Record<string, unknown>): {
+  fork: string;
+  forkMain: string;
+  upstreamTip: string;
+  cleanup: () => void;
+} {
+  const fx = buildForkPair({ "base.txt": "base\n" });
+  const forkMain = commitFiles(
+    fx.fork,
+    {
+      ".gitignore": "out/\n.gate-*\n",
+      ".upstream/config.json": JSON.stringify(upstream, null, 2) + "\n",
+      "mine.txt": "mine\n",
+    },
+    "fork",
+  );
+  const upstreamTip = commitFiles(fx.up, { "up.txt": "up\n" }, "upstream change");
+  return { fork: fx.fork, forkMain, upstreamTip, cleanup: fx.cleanup };
+}
+
+test("baseline gates run on the pre-merge commit and see the phase", async () => {
+  const fx = buildGateFixture({
+    baseline: [
+      "git rev-parse HEAD > .gate-baseline-sha",
+      "echo $SUPER_DEV_UPSTREAM_PHASE > .gate-baseline-phase",
+    ],
+    verify: ["echo $SUPER_DEV_UPSTREAM_PHASE > .gate-verify-phase"],
+  });
+  try {
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.match(text(started), /### Baseline/);
+    assert.equal(readFileSync(join(fx.fork, ".gate-baseline-sha"), "utf-8").trim(), fx.forkMain);
+    assert.equal(readFileSync(join(fx.fork, ".gate-baseline-phase"), "utf-8").trim(), "baseline");
+    assert.equal(g(fx.fork, "rev-parse", "MERGE_HEAD"), fx.upstreamTip);
+
+    const verified = await call("upstream_verify", {}, fx.fork);
+    assert.match(text(verified), /✅ All checks passed!/);
+    assert.equal(readFileSync(join(fx.fork, ".gate-verify-phase"), "utf-8").trim(), "verify");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+for (const [name, gate, pattern] of [
+  ["a failing baseline gate", "echo broken && exit 1", /Baseline gates failed/],
+  ["a baseline gate that modifies tracked files", "echo changed > mine.txt", /modified tracked files[\s\S]*mine\.txt/],
+  [
+    "a baseline gate that commits",
+    "git -c user.name=t -c user.email=t@example.com commit --allow-empty -q -m snapshots",
+    /moved HEAD/,
+  ],
+  ["a baseline gate that switches branches", "git checkout -q -b elsewhere", /moved HEAD[\s\S]*After: elsewhere/],
+] as const) {
+  test(`${name} starts nothing`, async () => {
+    const fx = buildGateFixture({ baseline: [gate] });
+    const movesHead = /moved HEAD/.test(pattern.source);
+    try {
+      const started = await call("upstream_status", { start_merge: true }, fx.fork);
+      assert.equal(started.isError, true, text(started));
+      assert.match(text(started), pattern);
+      if (!movesHead) {
+        assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+        assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
+      }
+      assert.equal(g(fx.fork, "branch", "--list", "upstream-merge-*"), "");
+      assert.equal(existsSync(join(fx.fork, ".git", "MERGE_HEAD")), false);
+      assert.equal(loadMergeState(fx.fork), null);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
+test("complete refuses until the user approves every diff artifact", async () => {
+  const fx = buildGateFixture({
+    verify: ["mkdir -p out/diff && printf one > out/diff/home-diff.png"],
+    artifacts: "out/**/*-diff.png",
+  });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const startHead = g(fx.fork, "rev-parse", "HEAD");
+    const artifact = join(fx.fork, "out", "diff", "home-diff.png");
+
+    const verified = text(await call("upstream_verify", {}, fx.fork));
+    assert.match(verified, /### Visual differences/);
+    assert.ok(verified.includes(`${artifact} (NOT approved)`), verified);
+    assert.doesNotMatch(verified, /All checks passed/);
+    assert.match(verified, /1 visual difference\(s\) are regressions until the user approves them/);
+
+    const refused = await call("upstream_complete", {}, fx.fork);
+    assert.equal(refused.isError, true, text(refused));
+    assert.ok(text(refused).includes(artifact), text(refused));
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const unknown = await call("upstream_complete", { approve_artifacts: ["out/diff/other-diff.png"] }, fx.fork);
+    assert.equal(unknown.isError, true, text(unknown));
+    assert.match(text(unknown), /not current diff artifacts[\s\S]*other-diff\.png/);
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const done = await call("upstream_complete", { approve_artifacts: [artifact] }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+    assert.match(text(done), /Approved visual differences:\n  - out\/diff\/home-diff\.png/);
+    const parents = g(fx.fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
+    assert.deepEqual(parents.slice(1), [fx.forkMain, fx.upstreamTip]);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("an artifact that changed after approval needs approving again", async () => {
+  const fx = buildGateFixture({ artifacts: ["out/**/*-diff.png"] });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
+    writeFileSync(join(fx.fork, "out", "diff", "first-diff.png"), "first");
+    writeFileSync(join(fx.fork, "out", "diff", "second-diff.png"), "second");
+    const startHead = g(fx.fork, "rev-parse", "HEAD");
+
+    // Approves the first; refuses because the second is still unapproved.
+    const partial = await call("upstream_complete", { approve_artifacts: ["out/diff/first-diff.png"] }, fx.fork);
+    assert.equal(partial.isError, true, text(partial));
+    assert.match(text(partial), /second-diff\.png/);
+    assert.doesNotMatch(text(partial), /first-diff\.png/);
+    assert.ok(loadMergeState(fx.fork)?.approvedArtifacts?.["out/diff/first-diff.png"]);
+
+    writeFileSync(join(fx.fork, "out", "diff", "first-diff.png"), "first, regenerated");
+    const verified = text(await call("upstream_verify", { commands: ["true"] }, fx.fork));
+    assert.match(verified, /first-diff\.png \(NOT approved\)/);
+
+    const stale = await call("upstream_complete", { approve_artifacts: ["out/diff/second-diff.png"] }, fx.fork);
+    assert.equal(stale.isError, true, text(stale));
+    assert.match(text(stale), /first-diff\.png/);
+    assert.doesNotMatch(text(stale), /second-diff\.png/);
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const done = await call("upstream_complete", { approve_artifacts: ["out/diff/first-diff.png"] }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("validateConfig rejects artifact globs that leave the project root", () => {
+  for (const artifacts of ["../shots/*.png", "/tmp/shots/*.png", ["out/*.png", "out/../../x.png"]]) {
+    const problem = validateConfig(normalizeConfig({ artifacts }));
+    assert.match(problem ?? "", /"artifacts"/, JSON.stringify(artifacts));
+  }
+  assert.equal(validateConfig(normalizeConfig({ artifacts: ["out/**/*-diff.png"] })), null);
+  assert.match(validateConfig(normalizeConfig({ baseline: "npm test" })) ?? "", /"baseline"/);
+});
+
+test("a ./-prefixed artifact glob still gates complete", async () => {
+  const fx = buildGateFixture({ artifacts: "./out/**/*-diff.png" });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
+    writeFileSync(join(fx.fork, "out", "diff", "home-diff.png"), "one");
+    const startHead = g(fx.fork, "rev-parse", "HEAD");
+
+    const verified = text(await call("upstream_verify", { commands: ["true"] }, fx.fork));
+    assert.match(verified, /home-diff\.png \(NOT approved\)/);
+
+    const refused = await call("upstream_complete", {}, fx.fork);
+    assert.equal(refused.isError, true, text(refused));
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const done = await call("upstream_complete", { approve_artifacts: ["./out/diff/home-diff.png"] }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+for (const [name, artifacts] of [
+  ["a number", 5],
+  ["an object", {}],
+  ["an empty array", []],
+  ["an empty string", ""],
+] as const) {
+  test(`artifacts set to ${name} mid-merge fails closed in verify and complete`, async () => {
+    const fx = buildGateFixture({ artifacts: "out/**/*-diff.png" });
+    try {
+      const started = await call("upstream_status", { start_merge: true }, fx.fork);
+      assert.equal(started.isError, undefined, text(started));
+      const startHead = g(fx.fork, "rev-parse", "HEAD");
+      writeFileSync(join(fx.fork, ".upstream", "config.json"), JSON.stringify({ artifacts }) + "\n");
+
+      const verified = await call("upstream_verify", { commands: ["true"] }, fx.fork);
+      assert.equal(verified.isError, true, text(verified));
+      assert.match(text(verified), /"artifacts"/);
+
+      const refused = await call("upstream_complete", {}, fx.fork);
+      assert.equal(refused.isError, true, text(refused));
+      assert.match(text(refused), /"artifacts"/);
+      assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
+test("start_merge refuses a malformed artifacts value", async () => {
+  const fx = buildGateFixture({ artifacts: 5 });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, true, text(started));
+    assert.match(text(started), /"artifacts"/);
+    assert.equal(loadMergeState(fx.fork), null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+for (const [name, config] of [
+  ["removed from the config", "{}\n"],
+  ["in a config that no longer parses", "{ not json\n"],
+] as const) {
+  test(`artifact globs ${name} mid-merge still gate complete`, async () => {
+    const fx = buildGateFixture({ artifacts: "out/**/*-diff.png" });
+    try {
+      const started = await call("upstream_status", { start_merge: true }, fx.fork);
+      assert.equal(started.isError, undefined, text(started));
+      assert.deepEqual(loadMergeState(fx.fork)?.artifactGlobs, ["out/**/*-diff.png"]);
+      mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
+      writeFileSync(join(fx.fork, "out", "diff", "home-diff.png"), "one");
+      writeFileSync(join(fx.fork, ".upstream", "config.json"), config);
+      const startHead = g(fx.fork, "rev-parse", "HEAD");
+
+      const verified = text(await call("upstream_verify", { commands: ["true"] }, fx.fork));
+      assert.match(verified, /home-diff\.png \(NOT approved\)/);
+
+      const refused = await call("upstream_complete", {}, fx.fork);
+      assert.equal(refused.isError, true, text(refused));
+      assert.match(text(refused), /home-diff\.png/);
+      assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
+test("validateConfig rejects artifact globs that would match nothing", () => {
+  for (const artifacts of [5, {}, [], "", "./", "out//*.png", "out/./*.png", "out/", "out\\*.png"]) {
+    const problem = validateConfig(normalizeConfig({ artifacts }));
+    assert.match(problem ?? "", /"artifacts"/, JSON.stringify(artifacts));
+  }
+  assert.equal(validateConfig(normalizeConfig({ artifacts: "./out/**/*-diff.png" })), null);
+});

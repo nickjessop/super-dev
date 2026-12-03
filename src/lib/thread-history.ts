@@ -285,7 +285,7 @@ const threadActiveSchema = {
     .optional()
     .describe(
       "Filter active threads to those used in a specific project folder path " +
-        "(substring match on folder_paths). E.g. 'runby' or 'super-dev'",
+        "(substring match on folder_paths). E.g. 'my-app' or 'super-dev'",
     ),
   search: z
     .string()

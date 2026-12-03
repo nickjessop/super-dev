@@ -64,18 +64,72 @@ export interface SpecState {
 // Upstream config (.upstream/config.json)
 // ---------------------------------------------------------------------------
 
+/**
+ * Legacy per-path policy map. Still read for existing configs; new configs
+ * should use `paths` (UpstreamPathRule[]) instead.
+ */
 export interface UpstreamPolicies {
   always_ours: string[];
   always_theirs: string[];
   manual_review: string[];
 }
 
+/**
+ * Per-path merge rule. `paths` is the canonical way to express per-path
+ * policy in .upstream/config.json.
+ */
+export interface UpstreamPathRule {
+  path: string;
+  policy: "ours" | "theirs" | "manual-review";
+  why?: string;
+}
+
+/**
+ * A verification gate. A plain string passes when the command exits 0. The
+ * object form can also require empty stdout or a substring in stdout+stderr.
+ */
+export type UpstreamVerifyCommand =
+  | string
+  | { command: string; expect_empty?: boolean; expect_output?: string };
+
 export interface UpstreamConfig {
+  /** Git remote name. Defaults to "upstream" when the file omits it. */
   remote: string;
+  /** Upstream branch. Defaults to "main" when the file omits it. */
   branch: string;
+  /** Legacy form of `paths`, still read for existing configs. */
   policies: UpstreamPolicies;
   categories: Record<string, string[]>;
   reTimestampMigrations?: boolean;
+  /** Per-path rules. Merged with legacy `policies` when deciding a file's policy. */
+  paths?: UpstreamPathRule[];
+  /**
+   * Last-synced upstream commit. Needed when upstream rewrote its history so
+   * `git merge-base` no longer finds the previous sync point.
+   */
+  base?: string;
+  /** Verification gates run by upstream_verify. */
+  verify?: UpstreamVerifyCommand[];
+  /**
+   * Gates run by start_merge on the pre-merge commit, before any branch is
+   * created or anything is merged (e.g. capturing screenshot baselines). A
+   * failing gate, or one that modifies tracked files, stops the merge start.
+   * Gates see SUPER_DEV_UPSTREAM_PHASE=baseline; verify gates see `verify`.
+   */
+  baseline?: UpstreamVerifyCommand[];
+  /**
+   * Globs, relative to the project root, matching diff artifacts the gates
+   * write (e.g. `test-results/**\/*-diff.png`). upstream_verify lists them and
+   * upstream_complete refuses until the user has approved each one. Start each
+   * glob with a fixed directory: the scan walks only that directory, so a glob
+   * that starts with a wildcard walks the whole project on every call.
+   */
+  artifacts?: string | string[];
+  verify_timeout_ms?: number;
+  /** Directory holding SQL migrations. Defaults to "supabase/migrations". */
+  migrationsDir?: string;
+  /** Unknown keys (e.g. `_comment`) are kept as-is. */
+  [key: string]: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +259,27 @@ export interface MergeState {
   allChangedFiles: string[];
   resolved: Record<string, true>;
   status: "in_progress" | "no_conflicts";
+  /** Upstream commit being merged. */
+  upstreamSha?: string;
+  /** Merge base used for the three-way merge. */
+  base?: string;
+  baseSource?: "config" | "argument" | "merge-base";
+  /** False when the merge ran in place on an existing branch. Absent in old states means true. */
+  createdBranch?: boolean;
+  strategy?: "merge";
+  /**
+   * Diff artifacts the user approved, keyed by path relative to the project
+   * root (forward slashes), valued by the sha256 of the content approved. An
+   * artifact whose content changed since needs approving again.
+   */
+  approvedArtifacts?: Record<string, string>;
+  /**
+   * The config's `artifacts` globs as they were when the merge started.
+   * upstream_verify and upstream_complete enforce these together with any in
+   * the live config, so editing or breaking the config mid-merge cannot drop
+   * the approval gate.
+   */
+  artifactGlobs?: string[];
 }
 
 // ---------------------------------------------------------------------------
