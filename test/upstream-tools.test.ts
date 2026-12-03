@@ -435,8 +435,8 @@ test("removeMergeState and clearMergeState clean up all merge state locations", 
 });
 
 test("matchesGlob treats regex metacharacters in patterns as literals", () => {
-  assert.equal(matchesGlob("apps/web/app/[locale]/auth/x/page.tsx", "apps/web/app/[locale]/auth/**"), true);
-  assert.equal(matchesGlob("apps/web/app/l/auth/x/page.tsx", "apps/web/app/[locale]/auth/**"), false);
+  assert.equal(matchesGlob("src/app/[locale]/auth/x/page.tsx", "src/app/[locale]/auth/**"), true);
+  assert.equal(matchesGlob("src/app/l/auth/x/page.tsx", "src/app/[locale]/auth/**"), false);
   assert.equal(matchesGlob("app/(user)/page.tsx", "app/(user)/*.tsx"), true);
   assert.equal(matchesGlob("app/user/page.tsx", "app/(user)/*.tsx"), false);
   assert.equal(matchesGlob("src/a+b.ts", "src/a+b.ts"), true);
