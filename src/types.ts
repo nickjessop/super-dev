@@ -110,6 +110,21 @@ export interface UpstreamConfig {
   base?: string;
   /** Verification gates run by upstream_verify. */
   verify?: UpstreamVerifyCommand[];
+  /**
+   * Gates run by start_merge on the pre-merge commit, before any branch is
+   * created or anything is merged (e.g. capturing screenshot baselines). A
+   * failing gate, or one that modifies tracked files, stops the merge start.
+   * Gates see SUPER_DEV_UPSTREAM_PHASE=baseline; verify gates see `verify`.
+   */
+  baseline?: UpstreamVerifyCommand[];
+  /**
+   * Globs, relative to the project root, matching diff artifacts the gates
+   * write (e.g. `test-results/**\/*-diff.png`). upstream_verify lists them and
+   * upstream_complete refuses until the user has approved each one. Start each
+   * glob with a fixed directory: the scan walks only that directory, so a glob
+   * that starts with a wildcard walks the whole project on every call.
+   */
+  artifacts?: string | string[];
   verify_timeout_ms?: number;
   /** Directory holding SQL migrations. Defaults to "supabase/migrations". */
   migrationsDir?: string;
@@ -252,6 +267,19 @@ export interface MergeState {
   /** False when the merge ran in place on an existing branch. Absent in old states means true. */
   createdBranch?: boolean;
   strategy?: "merge";
+  /**
+   * Diff artifacts the user approved, keyed by path relative to the project
+   * root (forward slashes), valued by the sha256 of the content approved. An
+   * artifact whose content changed since needs approving again.
+   */
+  approvedArtifacts?: Record<string, string>;
+  /**
+   * The config's `artifacts` globs as they were when the merge started.
+   * upstream_verify and upstream_complete enforce these together with any in
+   * the live config, so editing or breaking the config mid-merge cannot drop
+   * the approval gate.
+   */
+  artifactGlobs?: string[];
 }
 
 // ---------------------------------------------------------------------------

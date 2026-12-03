@@ -1,11 +1,15 @@
 import { exec, execFile } from "child_process";
 import { promisify } from "util";
+import { createHash } from "crypto";
 import {
   existsSync,
   readFileSync,
   writeFileSync,
   mkdirSync,
   unlinkSync,
+  readdirSync,
+  lstatSync,
+  type Dirent,
 } from "fs";
 import { join, dirname, relative, resolve, isAbsolute, sep } from "path";
 import { z } from "zod";
@@ -201,6 +205,47 @@ function validateConfig(config: UpstreamConfig): string | null {
   }
   if (config.migrationsDir !== undefined && typeof config.migrationsDir !== "string") {
     return `"migrationsDir" must be a string`;
+  }
+  if (config.baseline !== undefined) {
+    if (!Array.isArray(config.baseline)) return `"baseline" must be an array of commands`;
+    for (const gate of config.baseline) {
+      if (typeof gate !== "string" && !(isRecord(gate) && typeof gate.command === "string")) {
+        return `every "baseline" entry must be a command string or an object with a string "command"; got ${JSON.stringify(gate)}`;
+      }
+    }
+  }
+  if (config.artifacts !== undefined) {
+    const problem = validateArtifacts(config.artifacts);
+    if (problem) return problem;
+  }
+  return null;
+}
+
+/** Strips a leading `./` so a glob compares against the walked `a/b` paths. */
+function normalizeArtifactGlob(pattern: string): string {
+  return pattern.replace(/^(?:\.\/)+/, "");
+}
+
+/** Returns a human-readable problem with an `artifacts` value, or null when it is usable. */
+function validateArtifacts(value: unknown): string | null {
+  const patterns = typeof value === "string" ? [value] : value;
+  if (
+    !Array.isArray(patterns) ||
+    patterns.length === 0 ||
+    !patterns.every((p) => typeof p === "string" && normalizeArtifactGlob(p) !== "")
+  ) {
+    return `"artifacts" must be a non-empty glob or a non-empty array of non-empty globs; got ${JSON.stringify(value)}`;
+  }
+  for (const pattern of patterns as string[]) {
+    if (isAbsolute(pattern) || pattern.startsWith("/") || pattern.split(/[\\/]/).includes("..")) {
+      return `every "artifacts" glob must be relative to the project root without ".." segments; got ${JSON.stringify(pattern)}`;
+    }
+    // Paths are matched as `a/b/c`, so an empty or `.` segment (after a
+    // leading `./`) or a backslash would make the glob match nothing.
+    const segments = normalizeArtifactGlob(pattern).split("/");
+    if (pattern.includes("\\") || segments.some((s) => s === "" || s === ".")) {
+      return `every "artifacts" glob must use "/" separators without empty or "." segments; got ${JSON.stringify(pattern)}`;
+    }
   }
   return null;
 }
@@ -1140,6 +1185,46 @@ async function startMerge(
       createdBranch = true;
     }
 
+    let baselineOutput: string | null = null;
+    const baselineGates = toVerifyGates(config.baseline);
+    if (baselineGates) {
+      // Recorded before the gates run: a gate that commits or switches
+      // branches would otherwise move the commit the baseline describes.
+      const headBeforeBaseline = await git(["rev-parse", "HEAD"], projectRoot);
+      console.error(`[upstream_status] Running ${baselineGates.length} baseline gate(s) on ${previousBranch}...`);
+      const baseline = await runGates({
+        gates: baselineGates,
+        projectRoot,
+        timeout: gateTimeout(config),
+        phase: "baseline",
+      });
+      if (!baseline.allPassed) {
+        return err(
+          `Baseline gates failed on the pre-merge commit, so the merge was not started. Nothing was changed.\n\n${baseline.output}`,
+        );
+      }
+      const headAfterBaseline = (await runGit(["rev-parse", "HEAD"], projectRoot)).stdout.trim();
+      const branchAfterBaseline = (await runGit(["branch", "--show-current"], projectRoot)).stdout.trim();
+      if (headAfterBaseline !== headBeforeBaseline || branchAfterBaseline !== previousBranch) {
+        return err(
+          `Baseline gates moved HEAD, so the merge was not started. ` +
+            `Baseline gates must not commit or switch branches.\n\n` +
+            `Before: ${previousBranch} at ${short(headBeforeBaseline)}\n` +
+            `After: ${branchAfterBaseline || "(detached HEAD)"} at ${headAfterBaseline ? short(headAfterBaseline) : "(unknown)"}\n\n` +
+            `Return to ${previousBranch} at ${short(headBeforeBaseline)} and try again.`,
+        );
+      }
+      const dirtyAfterBaseline = await git(["status", "--porcelain", "--untracked-files=no"], projectRoot);
+      if (dirtyAfterBaseline) {
+        return err(
+          `Baseline gates modified tracked files, so the merge was not started. ` +
+            `Baseline gates must only write untracked or ignored files. Restore these files and try again:\n\n${dirtyAfterBaseline}`,
+        );
+      }
+      baselineOutput =
+        `Baseline gates passed on the pre-merge commit (${short(headBeforeBaseline)}).\n\n${baseline.output}`;
+    }
+
     if (createdBranch) {
       console.error(`[upstream_status] Creating merge branch ${mergeBranch}...`);
       await git(["checkout", "-b", mergeBranch], projectRoot);
@@ -1211,6 +1296,7 @@ async function startMerge(
     // path policy could never restore the deleted source.
     const allChangedFiles = await gitPaths(["diff", "--name-only", "-z", "--no-renames", "HEAD"], projectRoot);
 
+    const artifactGlobs = artifactPatterns(config);
     const mergeState: MergeState = {
       branch: mergeBranch,
       previousBranch,
@@ -1226,6 +1312,7 @@ async function startMerge(
       baseSource: resolved.source,
       createdBranch,
       strategy: "merge",
+      ...(artifactGlobs ? { artifactGlobs } : {}),
     };
     saveMergeState(projectRoot, mergeState);
 
@@ -1244,6 +1331,9 @@ async function startMerge(
     output += `Conflicts: ${finalConflicts.length}\n`;
     output += `Files with an ours/theirs policy (conflicted or not): ${policyFiles.length}\n`;
 
+    if (baselineOutput !== null) {
+      output += `\n### Baseline\n\n${baselineOutput}`;
+    }
     if (reTimestampLogs.length > 0) {
       output += `\n### 🕒 Re-timestamped Migrations\n\n`;
       for (const log of reTimestampLogs) {
@@ -1714,74 +1804,22 @@ function tailLines(text: string, max: number): string {
 
 const execAsync = promisify(exec);
 
-const upstreamVerifySchema = {
-  commands: z
-    .array(z.string())
-    .optional()
-    .describe(
-      "Shell commands to run. Defaults to config `verify`, else typecheck and lint for the detected package manager.",
-    ),
-  fix: z
-    .boolean()
-    .optional()
-    .default(false)
-    .describe("If true, append ' -- --fix' to lint commands"),
-  deps_installed: z
-    .boolean()
-    .optional()
-    .describe("Set to true if you have already run npm/pnpm install manually after dependency changes"),
-};
+type GatePhase = "baseline" | "verify";
 
-async function upstreamVerify(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { commands, fix, deps_installed } = args as {
-    commands?: string[];
-    fix?: boolean;
-    deps_installed?: boolean;
-  };
-
-  const state = loadMergeState(projectRoot);
-  const config = loadConfig(projectRoot);
-
-  let gates: VerifyGate[] =
-    (commands && commands.length > 0 ? commands.map((command) => ({ command })) : null) ??
-    toVerifyGates(config?.verify) ??
-    defaultVerifyCommands(projectRoot).map((command) => ({ command }));
-
-  if (fix) {
-    gates = gates.map((g) => (g.command.includes("lint") ? { ...g, command: `${g.command} -- --fix` } : g));
-  }
-
-  const timeout =
-    typeof config?.verify_timeout_ms === "number" && config.verify_timeout_ms > 0
-      ? config.verify_timeout_ms
-      : DEFAULT_VERIFY_TIMEOUT_MS;
-
-  let output = `## Verification Results\n\n`;
+/**
+ * Runs gates in order from the project root and formats their results.
+ * Gates see SUPER_DEV_UPSTREAM_PHASE so one script can serve both phases.
+ */
+async function runGates(opts: {
+  gates: VerifyGate[];
+  projectRoot: string;
+  timeout: number;
+  phase: GatePhase;
+}): Promise<{ output: string; allPassed: boolean }> {
+  const { gates, projectRoot, timeout, phase } = opts;
+  const env = { ...process.env, SUPER_DEV_UPSTREAM_PHASE: phase };
+  let output = "";
   let allPassed = true;
-
-  if (state) {
-    const dependencyFiles = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pnpm-workspace.yaml"];
-    const hasDependencyChanges = state.allChangedFiles.some((f) =>
-      dependencyFiles.some((df) => f.endsWith(df)),
-    );
-
-    if (hasDependencyChanges && !deps_installed) {
-      let installCmd = "npm install";
-      if (existsSync(join(projectRoot, "pnpm-lock.yaml"))) {
-        installCmd = "pnpm install";
-      } else if (existsSync(join(projectRoot, "yarn.lock"))) {
-        installCmd = "yarn install";
-      }
-
-      output += `⚠️ **Dependency changes detected in the merge!**\n`;
-      output += `Dependencies are out of date. Do not continue until you run the \`terminal\` tool with the command \`${installCmd}\` to install them.\n`;
-      output += `Once installed, run \`upstream_verify\` again with the parameter \`deps_installed: true\` to bypass this warning and run the actual verifications.\n\n`;
-      return ok(output);
-    }
-  }
 
   for (const gate of gates) {
     output += `### \`${gate.command}\`\n\n`;
@@ -1792,6 +1830,7 @@ async function upstreamVerify(
       // Commands are shell strings by design: they come from the caller or the project's committed config.
       const result = await execAsync(gate.command, {
         cwd: projectRoot,
+        env,
         maxBuffer: GIT_MAX_BUFFER,
         timeout,
       });
@@ -1832,7 +1871,239 @@ async function upstreamVerify(
     }
   }
 
-  output += `---\n\n${allPassed ? "✅ All checks passed!" : "❌ Some checks failed."}`;
+  return { output, allPassed };
+}
+
+function gateTimeout(config: UpstreamConfig | null): number {
+  return typeof config?.verify_timeout_ms === "number" && config.verify_timeout_ms > 0
+    ? config.verify_timeout_ms
+    : DEFAULT_VERIFY_TIMEOUT_MS;
+}
+
+// ---------------------------------------------------------------------------
+// Diff artifacts (config `artifacts`)
+// ---------------------------------------------------------------------------
+
+const ARTIFACT_SKIP_DIRS = new Set([".git", "node_modules"]);
+
+/** The config's artifact globs, normalised; null when the key is absent or unusable. */
+function artifactPatterns(config: UpstreamConfig | null): string[] | null {
+  const raw = config?.artifacts;
+  if (raw === undefined || validateArtifacts(raw)) return null;
+  const patterns = typeof raw === "string" ? [raw] : raw;
+  return patterns.map(normalizeArtifactGlob);
+}
+
+/**
+ * The artifact globs the approval gate enforces: those snapshotted into merge
+ * state by start_merge plus any in the live config. Removing, breaking or
+ * failing to parse the live config mid-merge therefore never drops the gate,
+ * and a live `artifacts` value that is present but invalid is an error rather
+ * than an empty gate.
+ */
+function gateArtifactPatterns(
+  projectRoot: string,
+  state: MergeState | null,
+): { patterns: string[] } | { error: ToolResult } {
+  const config = loadConfig(projectRoot);
+  if (config?.artifacts !== undefined) {
+    const problem = validateArtifacts(config.artifacts);
+    if (problem) {
+      return {
+        error: err(
+          `Invalid upstream config: ${problem}\n\nThe diff artifact gate cannot tell which files to check, so nothing was done. Fix "artifacts" and try again.`,
+        ),
+      };
+    }
+  }
+  const patterns = new Set([...(state?.artifactGlobs ?? []), ...(artifactPatterns(config) ?? [])]);
+  return { patterns: [...patterns] };
+}
+
+/** The path segments of a glob before the first one containing a wildcard. */
+function staticGlobPrefix(pattern: string): string {
+  const segments = pattern.split("/");
+  const fixed: string[] = [];
+  for (const segment of segments.slice(0, -1)) {
+    if (/[*?[]/.test(segment)) break;
+    fixed.push(segment);
+  }
+  return fixed.filter((s) => s !== "" && s !== ".").join("/");
+}
+
+/**
+ * Regular files under the project root matching any artifact glob, as sorted
+ * relative paths with forward slashes. Symlinks are never followed.
+ */
+function listArtifacts(projectRoot: string, patterns: string[]): string[] {
+  const found = new Set<string>();
+
+  const walk = (relDir: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(join(projectRoot, relDir), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!ARTIFACT_SKIP_DIRS.has(entry.name)) walk(rel);
+      } else if (entry.isFile() && patterns.some((p) => matchesGlob(rel, p))) {
+        found.add(rel);
+      }
+    }
+  };
+
+  for (const prefix of new Set(patterns.map(staticGlobPrefix))) {
+    if (prefix && !isInsideRoot(projectRoot, prefix)) continue;
+    // A symlinked prefix directory could point outside the root; skip it.
+    if (prefix && hasSymlinkSegment(projectRoot, prefix)) continue;
+    walk(prefix);
+  }
+  return [...found].sort();
+}
+
+function hasSymlinkSegment(projectRoot: string, relPath: string): boolean {
+  let current = projectRoot;
+  for (const segment of relPath.split("/")) {
+    current = join(current, segment);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function hashFile(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+/** Accepts the relative path or the absolute path upstream_verify printed. */
+function toArtifactKey(projectRoot: string, path: string): string {
+  const rel = isAbsolute(path) ? relative(resolve(projectRoot), path) : path;
+  return rel.split(sep).join("/").replace(/^\.\//, "");
+}
+
+interface ArtifactStatus {
+  path: string;
+  absolutePath: string;
+  hash: string;
+  approved: boolean;
+}
+
+function artifactStatuses(
+  projectRoot: string,
+  patterns: string[],
+  approvals: Record<string, string> | undefined,
+): ArtifactStatus[] {
+  return listArtifacts(projectRoot, patterns).map((path) => {
+    const absolutePath = join(resolve(projectRoot), path);
+    const hash = hashFile(absolutePath);
+    return { path, absolutePath, hash, approved: approvals?.[path] === hash };
+  });
+}
+
+const upstreamVerifySchema = {
+  commands: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Shell commands to run. Defaults to config `verify`, else typecheck and lint for the detected package manager.",
+    ),
+  fix: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("If true, append ' -- --fix' to lint commands"),
+  deps_installed: z
+    .boolean()
+    .optional()
+    .describe("Set to true if you have already run npm/pnpm install manually after dependency changes"),
+};
+
+async function upstreamVerify(
+  args: Record<string, unknown>,
+  { projectRoot }: AppContext,
+): Promise<ToolResult> {
+  const { commands, fix, deps_installed } = args as {
+    commands?: string[];
+    fix?: boolean;
+    deps_installed?: boolean;
+  };
+
+  const state = loadMergeState(projectRoot);
+  const config = loadConfig(projectRoot);
+
+  let gates: VerifyGate[] =
+    (commands && commands.length > 0 ? commands.map((command) => ({ command })) : null) ??
+    toVerifyGates(config?.verify) ??
+    defaultVerifyCommands(projectRoot).map((command) => ({ command }));
+
+  if (fix) {
+    gates = gates.map((g) => (g.command.includes("lint") ? { ...g, command: `${g.command} -- --fix` } : g));
+  }
+
+  const timeout = gateTimeout(config);
+
+  let output = `## Verification Results\n\n`;
+  let allPassed = true;
+
+  if (state) {
+    const dependencyFiles = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "pnpm-workspace.yaml"];
+    const hasDependencyChanges = state.allChangedFiles.some((f) =>
+      dependencyFiles.some((df) => f.endsWith(df)),
+    );
+
+    if (hasDependencyChanges && !deps_installed) {
+      let installCmd = "npm install";
+      if (existsSync(join(projectRoot, "pnpm-lock.yaml"))) {
+        installCmd = "pnpm install";
+      } else if (existsSync(join(projectRoot, "yarn.lock"))) {
+        installCmd = "yarn install";
+      }
+
+      output += `⚠️ **Dependency changes detected in the merge!**\n`;
+      output += `Dependencies are out of date. Do not continue until you run the \`terminal\` tool with the command \`${installCmd}\` to install them.\n`;
+      output += `Once installed, run \`upstream_verify\` again with the parameter \`deps_installed: true\` to bypass this warning and run the actual verifications.\n\n`;
+      return ok(output);
+    }
+  }
+
+  const gatePatterns = gateArtifactPatterns(projectRoot, state);
+  if ("error" in gatePatterns) return gatePatterns.error;
+  const patterns = gatePatterns.patterns.length > 0 ? gatePatterns.patterns : null;
+
+  const result = await runGates({ gates, projectRoot, timeout, phase: "verify" });
+  output += result.output;
+  allPassed = result.allPassed;
+  const artifacts = patterns ? artifactStatuses(projectRoot, patterns, state?.approvedArtifacts) : [];
+  const unapproved = artifacts.filter((a) => !a.approved);
+  if (patterns) {
+    output += `### Visual differences
+
+`;
+    if (artifacts.length === 0) {
+      output += `No visual differences found (nothing matches ${patterns.map((p) => `\`${p}\``).join(", ")}).\n\n`;
+    } else {
+      for (const artifact of artifacts) {
+        output += `  - ${artifact.absolutePath} (${artifact.approved ? "approved" : "NOT approved"})\n`;
+      }
+      output += `\n`;
+    }
+  }
+
+  output += `---\n\n`;
+  if (unapproved.length > 0) {
+    output +=
+      `${allPassed ? "⚠️ Gates passed, but" : "❌ Some checks failed, and"} ${unapproved.length} visual difference(s) are regressions until the user approves them. ` +
+      `Show every listed artifact to the user and ask them to approve each one. ` +
+      `upstream_complete refuses to commit until each is passed in \`approve_artifacts\` after the user approved it.`;
+  } else {
+    output += allPassed ? "✅ All checks passed!" : "❌ Some checks failed.";
+  }
 
   return ok(output);
 }
@@ -1859,16 +2130,78 @@ const upstreamCompleteSchema = {
     .optional()
     .default(true)
     .describe("With merge_to: delete the merge branch afterwards, if the tool created it"),
+  approve_artifacts: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Diff artifact paths (as listed by upstream_verify) that the user has explicitly approved after seeing them. Never approve on the user's behalf.",
+    ),
 };
+
+/**
+ * Records the user's approvals, then returns the error to hand back while any
+ * current diff artifact lacks an approval matching its content, or else the
+ * approved artifacts. Artifacts are scanned now, not taken from upstream_verify.
+ */
+function checkArtifactApprovals(
+  projectRoot: string,
+  state: MergeState,
+  approve: string[] | undefined,
+): { error: ToolResult } | { approved: ArtifactStatus[] } {
+  const gatePatterns = gateArtifactPatterns(projectRoot, state);
+  if ("error" in gatePatterns) return gatePatterns;
+  const { patterns } = gatePatterns;
+  if (patterns.length === 0) return { approved: [] };
+
+  const current = artifactStatuses(projectRoot, patterns, state.approvedArtifacts);
+  const byPath = new Map(current.map((a) => [a.path, a]));
+  const requested = (approve ?? []).map((p) => ({ given: p, key: toArtifactKey(projectRoot, p) }));
+  const unknown = requested.filter((r) => !byPath.has(r.key));
+  if (unknown.length > 0) {
+    return {
+      error: err(
+        `Nothing was committed. These approve_artifacts entries are not current diff artifacts:\n\n` +
+          unknown.map((r) => `  - ${r.given}`).join("\n") +
+          `\n\nRun upstream_verify to list the current artifacts.`,
+      ),
+    };
+  }
+
+  if (requested.length > 0) {
+    const approvals = { ...(state.approvedArtifacts ?? {}) };
+    for (const r of requested) {
+      const artifact = byPath.get(r.key);
+      if (!artifact) continue;
+      approvals[artifact.path] = artifact.hash;
+      artifact.approved = true;
+    }
+    state.approvedArtifacts = approvals;
+    saveMergeState(projectRoot, state);
+  }
+
+  const unapproved = current.filter((a) => !a.approved);
+  if (unapproved.length > 0) {
+    return {
+      error: err(
+        `Nothing was committed. ${unapproved.length} visual difference(s) are regressions until the user approves them:\n\n` +
+          unapproved.map((a) => `  - ${a.absolutePath}`).join("\n") +
+          `\n\nShow each one to the user and ask for approval. Pass only the ones the user explicitly approved in approve_artifacts. ` +
+          `An artifact whose content changed since it was approved needs approving again.`,
+      ),
+    };
+  }
+  return { approved: current };
+}
 
 async function upstreamComplete(
   args: Record<string, unknown>,
   { projectRoot }: AppContext,
 ): Promise<ToolResult> {
-  const { message, merge_to, cleanup } = args as {
+  const { message, merge_to, cleanup, approve_artifacts } = args as {
     message?: string;
     merge_to?: string;
     cleanup?: boolean;
+    approve_artifacts?: string[];
   };
 
   const state = loadMergeState(projectRoot);
@@ -1888,6 +2221,9 @@ async function upstreamComplete(
           `\n\nResolve all conflicts first with upstream_resolve_file or upstream_resolve_batch.`,
       );
     }
+
+    const approvals = checkArtifactApprovals(projectRoot, state, approve_artifacts);
+    if ("error" in approvals) return approvals.error;
 
     const commitMsg =
       message || `chore: merge upstream ${state.remote}/${state.remoteBranch}`;
@@ -1933,6 +2269,11 @@ async function upstreamComplete(
       `Message: ${commitMsg}\n` +
       `Branch: ${mergeBranch}\n` +
       `Files changed: ${state.allChangedFiles.length}\n`;
+    if (approvals.approved.length > 0) {
+      output +=
+        `Approved visual differences:\n` +
+        approvals.approved.map((a) => `  - ${a.path}\n`).join("");
+    }
 
     if (!merge_to) {
       output += `\nCommitted on ${mergeBranch}. No other branch was touched; open a PR or merge it yourself.`;
@@ -2015,7 +2356,7 @@ export const upstreamTools: ToolDef[] = [
   {
     name: "upstream_status",
     description:
-      "Check how many commits behind upstream you are since the last sync (git merge-base, or the recorded `base` when upstream rewrote history), and list pending upstream commits. Pass remote_url to initialize config. Pass start_merge to begin a merge.",
+      "Check how many commits behind upstream you are since the last sync (git merge-base, or the recorded `base` when upstream rewrote history), and list pending upstream commits. Pass remote_url to initialize config. Pass start_merge to begin a merge; it first runs the config `baseline` gates on the pre-merge commit and starts nothing if they fail.",
     schema: upstreamStatusSchema,
     handler: upstreamStatus,
   },
@@ -2049,14 +2390,14 @@ export const upstreamTools: ToolDef[] = [
   {
     name: "upstream_verify",
     description:
-      "Run verification gates (config `verify`, or typecheck and lint) to validate the merge result.",
+      "Run verification gates (config `verify`, or typecheck and lint) to validate the merge result, then list the diff artifacts matching config `artifacts` with their approval status.",
     schema: upstreamVerifySchema,
     handler: upstreamVerify,
   },
   {
     name: "upstream_complete",
     description:
-      "Commit the merge (tracked files only) on the merge branch. Only merges into another branch when merge_to is passed.",
+      "Commit the merge (tracked files only) on the merge branch. Refuses while any diff artifact matching config `artifacts` lacks the user's approval (approve_artifacts). Only merges into another branch when merge_to is passed.",
     schema: upstreamCompleteSchema,
     handler: upstreamComplete,
   },

@@ -254,6 +254,8 @@ For projects that fork or customize an upstream template repository. Run `/upstr
 - **policies** (legacy): the older map form, `{ "always_ours": [...], "always_theirs": [...], "manual_review": [...] }`. It is still read and merged with `paths` so existing configs keep working, but new configs should use `paths`.
 - **base**: the upstream commit you last synced. Only needed when upstream rewrote its history and `git merge-base` finds a very old commit. The tool then three-way merges against `base` and records a normal merge with upstream as the second parent, so later syncs find the right merge-base on their own and `base` goes stale harmlessly.
 - **verify**: gates for `upstream_verify`. Each entry is a shell string (passes on exit 0) or `{ "command", "expect_empty": true, "expect_output": "..." }`. Defaults to typecheck and lint for the detected package manager. `verify_timeout_ms` defaults to 600000. These commands run through a shell by design, because they come from your committed config; all git calls run without a shell.
+- **baseline**: gates run by `start_merge` on the pre-merge commit, before any branch is created or anything is merged, in the same format as `verify`. Use them to capture whatever the verify gates compare against, such as screenshot baselines. If a baseline gate fails, modifies tracked files, commits or switches branches, the merge does not start and the tool changes nothing. Every gate gets a `SUPER_DEV_UPSTREAM_PHASE` environment variable (`baseline` or `verify`), so one script can serve both phases.
+- **artifacts**: a glob or array of globs, relative to the project root, matching the diff artifacts your gates write (for example `test-results/**/*-diff.png`). `upstream_verify` lists every match with its absolute path and approval status, and does not report success while any is unapproved. `upstream_complete` refuses to commit until the user has approved each one, passed in `approve_artifacts`. Approval is tied to the artifact's content hash, so an artifact regenerated with different content needs approving again. Gates should delete stale artifacts from earlier runs themselves. Start each glob with a fixed directory, as in the example: the scan walks only that directory (skipping `.git` and `node_modules`), so a glob such as `**/*-diff.png` walks the whole project on every `upstream_verify` and `upstream_complete`. A leading `./` is ignored. The globs are recorded when the merge starts, and both tools keep enforcing them even if `artifacts` is edited or removed mid-merge. An `artifacts` value that is present but invalid is an error, never an empty gate.
 - **migrationsDir**: where SQL migrations live (default `supabase/migrations`).
 - **reTimestampMigrations**: By default (`true`), upstream Supabase database migrations are dynamically re-timestamped to the moment of the merge to prevent chronological execution errors in your CI/CD pipelines. Set to `false` to disable this behavior.
 - **Categories**: group files by type (dependencies, UI components, infrastructure) with glob patterns
@@ -267,18 +269,22 @@ For projects that fork or customize an upstream template repository. Run `/upstr
   ],
   "verify": [
     "pnpm typecheck",
-    { "command": "pnpm supabase db diff", "expect_empty": true }
-  ]
+    { "command": "pnpm supabase db diff", "expect_empty": true },
+    "pnpm screenshots:compare"
+  ],
+  "baseline": ["pnpm screenshots:baseline"],
+  "artifacts": "test-results/**/*-diff.png"
 }
 ```
 
 **Merge workflow:**
 
 1. **Assessment**: check how many commits you're behind since the base, review what changed
-2. **Start merge**: merges on a new `upstream-merge-<timestamp>` branch, or on `merge_branch` (the current branch merges in place). Untracked files do not block it. Only the `merge` strategy exists; `rebase` was never implemented and has been removed.
+2. **Start merge**: runs the `baseline` gates on the pre-merge commit, then merges on a new `upstream-merge-<timestamp>` branch, or on `merge_branch` (the current branch merges in place). Untracked files do not block it. Only the `merge` strategy exists; `rebase` was never implemented and has been removed.
 3. **Resolution**: `upstream_resolve_batch` applies ours/theirs path policies to every changed file, not only conflicts, so files upstream adds under an `ours` path are removed. Resolving by `category` touches only conflicts, so files in that category that merged cleanly keep your changes. Then work through manual conflicts one by one with diffs and recommendations
-4. **Verification**: run the configured gates (or typecheck and lint)
-5. **Complete**: commits tracked files only (`git add -u`) on the merge branch and stops. It merges into another branch only when you pass `merge_to`; it no longer merges into `main` by default.
+4. **Verification**: run the configured gates (or typecheck and lint) and list any diff artifacts matching `artifacts`
+5. **Approval**: show every listed artifact to the user. Any visual difference is a regression until the user approves it; pass only the approved ones to `upstream_complete` as `approve_artifacts`
+6. **Complete**: commits tracked files only (`git add -u`) on the merge branch and stops. It merges into another branch only when you pass `merge_to`; it no longer merges into `main` by default.
 
 Merge-resolution tools (`upstream_categorize_changes`, `upstream_resolve_file`, `upstream_resolve_batch`, `upstream_diff_file`, `upstream_verify`, `upstream_complete`, `upstream_abort`) are hidden until a merge is active, then disappear when it completes.
 

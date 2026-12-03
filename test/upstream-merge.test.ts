@@ -11,6 +11,8 @@ import {
   getEffectivePolicies,
   getPolicyForFile,
   resolveBase,
+  validateConfig,
+  normalizeConfig,
 } from "../src/lib/upstream-tools.js";
 import { getZedSuperDevDir } from "../src/lib/settings.js";
 import type { ToolResult } from "../src/types.js";
@@ -631,4 +633,261 @@ test("abort still cleans up a recorded-base merge whose MERGE_HEAD went missing"
   } finally {
     fx.cleanup();
   }
+});
+// ---------------------------------------------------------------------------
+// Baseline gates and diff-artifact approval
+// ---------------------------------------------------------------------------
+
+/** A fork one upstream commit behind, with `upstream` as its committed config. */
+function buildGateFixture(upstream: Record<string, unknown>): {
+  fork: string;
+  forkMain: string;
+  upstreamTip: string;
+  cleanup: () => void;
+} {
+  const fx = buildForkPair({ "base.txt": "base\n" });
+  const forkMain = commitFiles(
+    fx.fork,
+    {
+      ".gitignore": "out/\n.gate-*\n",
+      ".upstream/config.json": JSON.stringify(upstream, null, 2) + "\n",
+      "mine.txt": "mine\n",
+    },
+    "fork",
+  );
+  const upstreamTip = commitFiles(fx.up, { "up.txt": "up\n" }, "upstream change");
+  return { fork: fx.fork, forkMain, upstreamTip, cleanup: fx.cleanup };
+}
+
+test("baseline gates run on the pre-merge commit and see the phase", async () => {
+  const fx = buildGateFixture({
+    baseline: [
+      "git rev-parse HEAD > .gate-baseline-sha",
+      "echo $SUPER_DEV_UPSTREAM_PHASE > .gate-baseline-phase",
+    ],
+    verify: ["echo $SUPER_DEV_UPSTREAM_PHASE > .gate-verify-phase"],
+  });
+  try {
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    assert.match(text(started), /### Baseline/);
+    assert.equal(readFileSync(join(fx.fork, ".gate-baseline-sha"), "utf-8").trim(), fx.forkMain);
+    assert.equal(readFileSync(join(fx.fork, ".gate-baseline-phase"), "utf-8").trim(), "baseline");
+    assert.equal(g(fx.fork, "rev-parse", "MERGE_HEAD"), fx.upstreamTip);
+
+    const verified = await call("upstream_verify", {}, fx.fork);
+    assert.match(text(verified), /✅ All checks passed!/);
+    assert.equal(readFileSync(join(fx.fork, ".gate-verify-phase"), "utf-8").trim(), "verify");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+for (const [name, gate, pattern] of [
+  ["a failing baseline gate", "echo broken && exit 1", /Baseline gates failed/],
+  ["a baseline gate that modifies tracked files", "echo changed > mine.txt", /modified tracked files[\s\S]*mine\.txt/],
+  [
+    "a baseline gate that commits",
+    "git -c user.name=t -c user.email=t@example.com commit --allow-empty -q -m snapshots",
+    /moved HEAD/,
+  ],
+  ["a baseline gate that switches branches", "git checkout -q -b elsewhere", /moved HEAD[\s\S]*After: elsewhere/],
+] as const) {
+  test(`${name} starts nothing`, async () => {
+    const fx = buildGateFixture({ baseline: [gate] });
+    const movesHead = /moved HEAD/.test(pattern.source);
+    try {
+      const started = await call("upstream_status", { start_merge: true }, fx.fork);
+      assert.equal(started.isError, true, text(started));
+      assert.match(text(started), pattern);
+      if (!movesHead) {
+        assert.equal(g(fx.fork, "branch", "--show-current"), "main");
+        assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
+      }
+      assert.equal(g(fx.fork, "branch", "--list", "upstream-merge-*"), "");
+      assert.equal(existsSync(join(fx.fork, ".git", "MERGE_HEAD")), false);
+      assert.equal(loadMergeState(fx.fork), null);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
+test("complete refuses until the user approves every diff artifact", async () => {
+  const fx = buildGateFixture({
+    verify: ["mkdir -p out/diff && printf one > out/diff/home-diff.png"],
+    artifacts: "out/**/*-diff.png",
+  });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    const startHead = g(fx.fork, "rev-parse", "HEAD");
+    const artifact = join(fx.fork, "out", "diff", "home-diff.png");
+
+    const verified = text(await call("upstream_verify", {}, fx.fork));
+    assert.match(verified, /### Visual differences/);
+    assert.ok(verified.includes(`${artifact} (NOT approved)`), verified);
+    assert.doesNotMatch(verified, /All checks passed/);
+    assert.match(verified, /1 visual difference\(s\) are regressions until the user approves them/);
+
+    const refused = await call("upstream_complete", {}, fx.fork);
+    assert.equal(refused.isError, true, text(refused));
+    assert.ok(text(refused).includes(artifact), text(refused));
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const unknown = await call("upstream_complete", { approve_artifacts: ["out/diff/other-diff.png"] }, fx.fork);
+    assert.equal(unknown.isError, true, text(unknown));
+    assert.match(text(unknown), /not current diff artifacts[\s\S]*other-diff\.png/);
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const done = await call("upstream_complete", { approve_artifacts: [artifact] }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+    assert.match(text(done), /Approved visual differences:\n  - out\/diff\/home-diff\.png/);
+    const parents = g(fx.fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
+    assert.deepEqual(parents.slice(1), [fx.forkMain, fx.upstreamTip]);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("an artifact that changed after approval needs approving again", async () => {
+  const fx = buildGateFixture({ artifacts: ["out/**/*-diff.png"] });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
+    writeFileSync(join(fx.fork, "out", "diff", "first-diff.png"), "first");
+    writeFileSync(join(fx.fork, "out", "diff", "second-diff.png"), "second");
+    const startHead = g(fx.fork, "rev-parse", "HEAD");
+
+    // Approves the first; refuses because the second is still unapproved.
+    const partial = await call("upstream_complete", { approve_artifacts: ["out/diff/first-diff.png"] }, fx.fork);
+    assert.equal(partial.isError, true, text(partial));
+    assert.match(text(partial), /second-diff\.png/);
+    assert.doesNotMatch(text(partial), /first-diff\.png/);
+    assert.ok(loadMergeState(fx.fork)?.approvedArtifacts?.["out/diff/first-diff.png"]);
+
+    writeFileSync(join(fx.fork, "out", "diff", "first-diff.png"), "first, regenerated");
+    const verified = text(await call("upstream_verify", { commands: ["true"] }, fx.fork));
+    assert.match(verified, /first-diff\.png \(NOT approved\)/);
+
+    const stale = await call("upstream_complete", { approve_artifacts: ["out/diff/second-diff.png"] }, fx.fork);
+    assert.equal(stale.isError, true, text(stale));
+    assert.match(text(stale), /first-diff\.png/);
+    assert.doesNotMatch(text(stale), /second-diff\.png/);
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const done = await call("upstream_complete", { approve_artifacts: ["out/diff/first-diff.png"] }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("validateConfig rejects artifact globs that leave the project root", () => {
+  for (const artifacts of ["../shots/*.png", "/tmp/shots/*.png", ["out/*.png", "out/../../x.png"]]) {
+    const problem = validateConfig(normalizeConfig({ artifacts }));
+    assert.match(problem ?? "", /"artifacts"/, JSON.stringify(artifacts));
+  }
+  assert.equal(validateConfig(normalizeConfig({ artifacts: ["out/**/*-diff.png"] })), null);
+  assert.match(validateConfig(normalizeConfig({ baseline: "npm test" })) ?? "", /"baseline"/);
+});
+
+test("a ./-prefixed artifact glob still gates complete", async () => {
+  const fx = buildGateFixture({ artifacts: "./out/**/*-diff.png" });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, undefined, text(started));
+    mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
+    writeFileSync(join(fx.fork, "out", "diff", "home-diff.png"), "one");
+    const startHead = g(fx.fork, "rev-parse", "HEAD");
+
+    const verified = text(await call("upstream_verify", { commands: ["true"] }, fx.fork));
+    assert.match(verified, /home-diff\.png \(NOT approved\)/);
+
+    const refused = await call("upstream_complete", {}, fx.fork);
+    assert.equal(refused.isError, true, text(refused));
+    assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+
+    const done = await call("upstream_complete", { approve_artifacts: ["./out/diff/home-diff.png"] }, fx.fork);
+    assert.equal(done.isError, undefined, text(done));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+for (const [name, artifacts] of [
+  ["a number", 5],
+  ["an object", {}],
+  ["an empty array", []],
+  ["an empty string", ""],
+] as const) {
+  test(`artifacts set to ${name} mid-merge fails closed in verify and complete`, async () => {
+    const fx = buildGateFixture({ artifacts: "out/**/*-diff.png" });
+    try {
+      const started = await call("upstream_status", { start_merge: true }, fx.fork);
+      assert.equal(started.isError, undefined, text(started));
+      const startHead = g(fx.fork, "rev-parse", "HEAD");
+      writeFileSync(join(fx.fork, ".upstream", "config.json"), JSON.stringify({ artifacts }) + "\n");
+
+      const verified = await call("upstream_verify", { commands: ["true"] }, fx.fork);
+      assert.equal(verified.isError, true, text(verified));
+      assert.match(text(verified), /"artifacts"/);
+
+      const refused = await call("upstream_complete", {}, fx.fork);
+      assert.equal(refused.isError, true, text(refused));
+      assert.match(text(refused), /"artifacts"/);
+      assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
+test("start_merge refuses a malformed artifacts value", async () => {
+  const fx = buildGateFixture({ artifacts: 5 });
+  try {
+    const started = await call("upstream_status", { start_merge: true }, fx.fork);
+    assert.equal(started.isError, true, text(started));
+    assert.match(text(started), /"artifacts"/);
+    assert.equal(loadMergeState(fx.fork), null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+for (const [name, config] of [
+  ["removed from the config", "{}\n"],
+  ["in a config that no longer parses", "{ not json\n"],
+] as const) {
+  test(`artifact globs ${name} mid-merge still gate complete`, async () => {
+    const fx = buildGateFixture({ artifacts: "out/**/*-diff.png" });
+    try {
+      const started = await call("upstream_status", { start_merge: true }, fx.fork);
+      assert.equal(started.isError, undefined, text(started));
+      assert.deepEqual(loadMergeState(fx.fork)?.artifactGlobs, ["out/**/*-diff.png"]);
+      mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
+      writeFileSync(join(fx.fork, "out", "diff", "home-diff.png"), "one");
+      writeFileSync(join(fx.fork, ".upstream", "config.json"), config);
+      const startHead = g(fx.fork, "rev-parse", "HEAD");
+
+      const verified = text(await call("upstream_verify", { commands: ["true"] }, fx.fork));
+      assert.match(verified, /home-diff\.png \(NOT approved\)/);
+
+      const refused = await call("upstream_complete", {}, fx.fork);
+      assert.equal(refused.isError, true, text(refused));
+      assert.match(text(refused), /home-diff\.png/);
+      assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
+    } finally {
+      fx.cleanup();
+    }
+  });
+}
+
+test("validateConfig rejects artifact globs that would match nothing", () => {
+  for (const artifacts of [5, {}, [], "", "./", "out//*.png", "out/./*.png", "out/", "out\\*.png"]) {
+    const problem = validateConfig(normalizeConfig({ artifacts }));
+    assert.match(problem ?? "", /"artifacts"/, JSON.stringify(artifacts));
+  }
+  assert.equal(validateConfig(normalizeConfig({ artifacts: "./out/**/*-diff.png" })), null);
 });

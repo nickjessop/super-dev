@@ -10,6 +10,8 @@ The upstream config is read from `.upstream/config.json` (committed and shared w
 - `policies` (legacy): the older `{ "always_ours", "always_theirs", "manual_review" }` map. It is still read and merged with `paths` for existing configs; do not add new entries to it.
 - `base`: the upstream commit you last synced. Only needed when upstream rewrote its history, so `git merge-base` finds a very old commit (status warns when you look hundreds of commits behind).
 - `verify`: gates for `upstream_verify`, either shell strings or `{ "command", "expect_empty", "expect_output" }`.
+- `baseline`: gates in the same format that `start_merge` runs on the pre-merge commit before merging anything, for example to capture screenshot baselines. Baselines are captured automatically; you do not run them yourself. Gates see `SUPER_DEV_UPSTREAM_PHASE` set to `baseline` or `verify`.
+- `artifacts`: globs matching the diff artifacts the gates write (for example `test-results/**/*-diff.png`). `upstream_verify` lists them and `upstream_complete` refuses to commit until the user has approved each one.
 
 If there is no config, ask the user for:
 - The upstream repository URL
@@ -31,7 +33,7 @@ Then call `upstream_status` with the `remote_url` to set things up. If a config 
 
 ### Phase 2: Start Merge
 
-1. Call `upstream_status` with `start_merge: true` to attempt the merge. It creates an `upstream-merge-<timestamp>` branch by default; pass `merge_branch` to use a named branch (the current branch merges in place, a missing one is created from HEAD). Untracked files do not block the merge. Only the `merge` strategy exists.
+1. Call `upstream_status` with `start_merge: true` to attempt the merge. It creates an `upstream-merge-<timestamp>` branch by default; pass `merge_branch` to use a named branch (the current branch merges in place, a missing one is created from HEAD). Untracked files do not block the merge. Only the `merge` strategy exists. If the config has `baseline` gates, they run first on the pre-merge commit; if one fails, modifies tracked files, commits or switches branches, nothing is started. Report the failure to the user.
 2. If there are conflicts, present them organized by category
 3. Call `upstream_categorize_changes` to get the full picture of ALL changed files
 
@@ -153,12 +155,13 @@ For each pattern change detected:
    - **Caused by dependency upgrades** (new Node/TS version) → may need clean install first
 3. Fix upstream-caused errors iteratively (max 3 passes)
 4. If lint errors, call `upstream_verify` with `fix: true`
-5. Report final status to user
+5. **Visual differences**: if `upstream_verify` lists any artifacts under "Visual differences", every one is a regression until the user approves it. Do not classify a diff as acceptable because you can explain its cause; an explained change is still a change the user has not seen. Show every changed screen (each listed artifact, by its absolute path) to the user, describe what differs, and ask the user to approve or reject each one individually.
+6. Report final status to user
 
 ### Phase 7: Complete
 
 1. Ask user: **"All checks pass. Ready to commit the merge?"**
-2. Call `upstream_complete` with a descriptive commit message. It stages tracked files only (`git add -u`) and commits on the merge branch; the commit has upstream as its second parent. It does not touch any other branch unless you pass `merge_to`.
+2. Call `upstream_complete` with a descriptive commit message. If there are diff artifacts, pass in `approve_artifacts` only the ones the user explicitly approved after seeing them; never approve on the user's behalf. The tool refuses to commit while any artifact is unapproved, and an artifact whose content changed since its approval must be shown and approved again. For a rejected diff, fix the cause and run `upstream_verify` again. It stages tracked files only (`git add -u`) and commits on the merge branch; the commit has upstream as its second parent. It does not touch any other branch unless you pass `merge_to`.
 3. Suggest pushing the merge branch and opening a PR. Only pass `merge_to` if the user explicitly asks to merge into another branch locally.
 
 ## Decision Heuristics
@@ -183,6 +186,7 @@ When recommending resolution strategies, apply these principles:
 - **Never resolve a conflict without explaining what both sides contain.** The user needs to understand what they're accepting or rejecting.
 - **Always check for pattern migrations.** The most dangerous upstream changes aren't conflicts — they're API changes in files that merge cleanly but leave your custom code calling a now-defunct API.
 - **Run verification before completing.** Never merge without a typecheck passing.
+- **Any visual difference is a regression until the user approves it.** Never decide a diff is acceptable because you can explain its cause. Show every changed screen to the user, ask for approval of each one, and pass to `approve_artifacts` only the artifacts the user explicitly approved.
 - **If in doubt, keep ours.** It's safer to miss an upstream improvement than to break something that's working.
 - **Track what was skipped.** If the user defers changes, note them so they can be revisited later.
 
