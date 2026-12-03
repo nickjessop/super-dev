@@ -65,15 +65,15 @@ function tempDir(): { root: string; cleanup: () => void } {
   return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-const runbyShapedConfig = {
+const handWrittenConfig = {
   _comment: ["Hand-written merge policy.", "Kept verbatim by the tool."],
   paths: [
-    { path: "apps/web/supabase/migrations/**", policy: "ours", why: "Migrations describe our database." },
-    { path: "apps/web/supabase/schemas/**", policy: "manual-review", why: "Column-scoped grants." },
-    { path: "apps/web/supabase/seed.sql", policy: "ours", why: "Demo data." },
-    { path: "pnpm-workspace.yaml", policy: "manual-review", why: "Keep catalog entries." },
+    { path: "db/migrations/**", policy: "ours", why: "Migrations describe our database." },
+    { path: "db/schema/**", policy: "manual-review", why: "Our grants differ from upstream." },
+    { path: "db/seed.sql", policy: "ours", why: "Demo data." },
+    { path: "package.json", policy: "manual-review", why: "Keep our dependency pins." },
   ],
-  afterMerge: ["pnpm --filter web run supabase:db:diff  # must output nothing"],
+  verify: ["npm run typecheck", { command: "npm run db:diff", expect_empty: true }],
 };
 
 interface RewrittenFixture {
@@ -143,28 +143,50 @@ function buildRewrittenFixture(): RewrittenFixture {
   return { fork, rewrittenBase, upstreamTip, forkMain, cleanup };
 }
 
-test("loadConfig normalizes a hand-written runby-shaped .upstream/config.json", () => {
+test("loadConfig normalizes a hand-written config with path rules", () => {
   const { root, cleanup } = tempDir();
   try {
     mkdirSync(join(root, ".upstream"));
-    writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify(runbyShapedConfig, null, 2));
+    writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify(handWrittenConfig, null, 2));
 
     const config = loadConfig(root);
     assert.ok(config);
     assert.equal(config.remote, "upstream");
     assert.equal(config.branch, "main");
     assert.deepEqual(config.categories, {});
-    assert.deepEqual(config._comment, runbyShapedConfig._comment);
-    assert.deepEqual(config.afterMerge, runbyShapedConfig.afterMerge);
+    assert.deepEqual(config._comment, handWrittenConfig._comment);
+    assert.deepEqual(config.verify, handWrittenConfig.verify);
 
     const policies = getEffectivePolicies(config);
-    assert.deepEqual(policies.always_ours, ["apps/web/supabase/migrations/**", "apps/web/supabase/seed.sql"]);
+    assert.deepEqual(policies.always_ours, ["db/migrations/**", "db/seed.sql"]);
     assert.deepEqual(policies.always_theirs, []);
-    assert.deepEqual(policies.manual_review, ["apps/web/supabase/schemas/**", "pnpm-workspace.yaml"]);
+    assert.deepEqual(policies.manual_review, ["db/schema/**", "package.json"]);
 
-    assert.equal(getPolicyForFile("apps/web/supabase/migrations/2026_x.sql", config), "ours");
-    assert.equal(getPolicyForFile("apps/web/supabase/schemas/03-accounts.sql", config), "manual");
-    assert.equal(getPolicyForFile("apps/web/app/page.tsx", config), null);
+    assert.equal(getPolicyForFile("db/migrations/2026_x.sql", config), "ours");
+    assert.equal(getPolicyForFile("db/schema/03-accounts.sql", config), "manual");
+    assert.equal(getPolicyForFile("src/app/page.tsx", config), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadConfig still reads the legacy policies map alongside paths", () => {
+  const { root, cleanup } = tempDir();
+  try {
+    mkdirSync(join(root, ".upstream"));
+    writeFileSync(
+      join(root, ".upstream", "config.json"),
+      JSON.stringify({
+        policies: { always_ours: ["legacy/**"], always_theirs: ["vendor/**"], manual_review: [] },
+        paths: [{ path: "db/migrations/**", policy: "ours" }],
+      }),
+    );
+
+    const config = loadConfig(root);
+    assert.ok(config);
+    assert.equal(getPolicyForFile("legacy/x.ts", config), "ours");
+    assert.equal(getPolicyForFile("vendor/x.ts", config), "theirs");
+    assert.equal(getPolicyForFile("db/migrations/1.sql", config), "ours");
   } finally {
     cleanup();
   }
@@ -176,15 +198,15 @@ test("init with remote_url preserves hand-written keys and does not shadow .upst
     initRepo(root);
     mkdirSync(join(root, ".upstream"));
     const configPath = join(root, ".upstream", "config.json");
-    writeFileSync(configPath, JSON.stringify(runbyShapedConfig, null, 2) + "\n");
+    writeFileSync(configPath, JSON.stringify(handWrittenConfig, null, 2) + "\n");
 
     const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
     assert.equal(result.isError, undefined, text(result));
 
     const saved = JSON.parse(readFileSync(configPath, "utf-8"));
-    assert.deepEqual(saved._comment, runbyShapedConfig._comment);
-    assert.deepEqual(saved.paths, runbyShapedConfig.paths);
-    assert.deepEqual(saved.afterMerge, runbyShapedConfig.afterMerge);
+    assert.deepEqual(saved._comment, handWrittenConfig._comment);
+    assert.deepEqual(saved.paths, handWrittenConfig.paths);
+    assert.deepEqual(saved.verify, handWrittenConfig.verify);
     assert.equal(saved.remote, "upstream");
     assert.equal(saved.branch, "main");
     assert.equal("policies" in saved, false, "policies were not passed, so none are written");

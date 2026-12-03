@@ -250,10 +250,10 @@ For projects that fork or customize an upstream template repository. Run `/upstr
 
 **Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config. A committed `.upstream/config.json` is the shared config: when it exists the tool reads and writes only that file, keeps keys it does not use (such as `_comment`), and never adds a shadowing `upstream` key to `.zed/super-dev/config.json`. An `upstream` key left in `.zed/super-dev/config.json` by an older version is ignored, with a warning, while `.upstream/config.json` exists. Without it, the config goes to `.zed/super-dev/config.json` (local, gitignored). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
 
-- **Policies**: files to `always_ours` (keep your version), `always_theirs` (take upstream), or `manual_review` (always stop and ask)
-- **paths**: per-path rules, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]`, merged with `policies`. The `why` text is shown for manual-review files.
+- **paths**: per-path merge policy, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]`. `ours` keeps your version, `theirs` takes upstream, `manual-review` always stops and asks. The `why` text is shown for manual-review files.
+- **policies** (legacy): the older map form, `{ "always_ours": [...], "always_theirs": [...], "manual_review": [...] }`. It is still read and merged with `paths` so existing configs keep working, but new configs should use `paths`.
 - **base**: the upstream commit you last synced. Only needed when upstream rewrote its history and `git merge-base` finds a very old commit. The tool then three-way merges against `base` and records a normal merge with upstream as the second parent, so later syncs find the right merge-base on their own and `base` goes stale harmlessly.
-- **verify** (alias **afterMerge**): gates for `upstream_verify`. Each entry is a shell string (passes on exit 0) or `{ "command", "expect_empty": true, "expect_output": "..." }`. Defaults to typecheck and lint for the detected package manager. `verify_timeout_ms` defaults to 600000. These commands run through a shell by design, because they come from your committed config; all git calls run without a shell.
+- **verify**: gates for `upstream_verify`. Each entry is a shell string (passes on exit 0) or `{ "command", "expect_empty": true, "expect_output": "..." }`. Defaults to typecheck and lint for the detected package manager. `verify_timeout_ms` defaults to 600000. These commands run through a shell by design, because they come from your committed config; all git calls run without a shell.
 - **migrationsDir**: where SQL migrations live (default `supabase/migrations`).
 - **reTimestampMigrations**: By default (`true`), upstream Supabase database migrations are dynamically re-timestamped to the moment of the merge to prevent chronological execution errors in your CI/CD pipelines. Set to `false` to disable this behavior.
 - **Categories**: group files by type (dependencies, UI components, infrastructure) with glob patterns
@@ -310,11 +310,7 @@ Super Dev uses a unified configuration file at `.zed/super-dev/config.json` (wit
   "upstream": {
     "remote": "upstream",
     "branch": "main",
-    "policies": {
-      "always_ours": [],
-      "always_theirs": [],
-      "manual_review": []
-    },
+    "paths": [],
     "categories": {}
   }
 }

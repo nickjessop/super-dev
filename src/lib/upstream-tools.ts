@@ -138,7 +138,7 @@ function stringArray(value: unknown): string[] {
 
 /**
  * Fills defaults for a config read from disk. Unknown keys (`_comment`,
- * `paths`, `afterMerge`, ...) are kept so the object can be written back.
+ * ...) are kept so the object can be written back.
  * `paths` is not folded into `policies` here; see getEffectivePolicies().
  */
 function normalizeConfig(raw: Record<string, unknown>): UpstreamConfig {
@@ -305,8 +305,8 @@ function withoutUndefined<T extends Record<string, unknown>>(obj: T): Partial<T>
  * Writes config changes and returns the path written (relative to the root).
  *
  * The argument is a patch: its keys are shallow-merged into what is already
- * on disk, so keys the caller does not pass (`_comment`, `paths`, `why`,
- * `afterMerge`, ...) survive. When `.upstream/` exists it is the shared,
+ * on disk, so keys the caller does not pass (`_comment`, `paths`, `verify`,
+ * ...) survive. When `.upstream/` exists it is the shared,
  * committed source of truth and is the only file written; no `upstream` key
  * is added to `.zed/super-dev/config.json`.
  */
@@ -480,7 +480,7 @@ function categorizeFile(
   return null;
 }
 
-/** `policies` plus the patterns from `paths`, in one structure. */
+/** Legacy `policies` plus the patterns from `paths`, in one structure. */
 function getEffectivePolicies(config: UpstreamConfig): UpstreamPolicies {
   const effective: UpstreamPolicies = {
     always_ours: [...(config.policies?.always_ours ?? [])],
@@ -838,15 +838,22 @@ const upstreamStatusSchema = {
     .optional()
     .describe(
       "Git URL of the upstream repository. Adds the git remote if missing and records remote/branch. " +
-        "If .upstream/config.json exists it is updated in place (other keys such as _comment, paths and afterMerge are kept); " +
-        "otherwise the config goes to .zed/super-dev/config.json. Existing policies/categories/paths are only replaced when passed.",
+        "If .upstream/config.json exists it is updated in place (other keys such as _comment, paths and verify are kept); " +
+        "otherwise the config goes to .zed/super-dev/config.json. Existing policies/categories are only replaced when passed. " +
+        "Per-path policy belongs in the config's `paths` array; edit .upstream/config.json to add rules.",
     ),
   remote: z.string().optional().describe("Git remote name (default: upstream)"),
   branch: z
     .string()
     .optional()
     .describe("Upstream branch to track (default: main)"),
-  policies: z.record(z.array(z.string())).optional(),
+  policies: z
+    .record(z.array(z.string()))
+    .optional()
+    .describe(
+      "Legacy per-path policy map ({ always_ours, always_theirs, manual_review }: glob[]). Still honored for existing configs; " +
+        "prefer the config's `paths` array: [{ path, policy: \"ours\" | \"theirs\" | \"manual-review\", why? }].",
+    ),
   categories: z.record(z.array(z.string())).optional(),
   // Status params
   verbose: z.boolean().optional(),
@@ -1020,7 +1027,9 @@ async function initUpstream(
       : {
           remote,
           branch,
-          policies: policiesPatch || { always_ours: [], always_theirs: [], manual_review: [] },
+          // New configs get the canonical `paths` array; legacy `policies` only when passed.
+          paths: [],
+          policies: policiesPatch,
           categories: opts.categories || {
             dependencies: ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"],
             ui_components: ["src/components/**"],
@@ -1710,7 +1719,7 @@ const upstreamVerifySchema = {
     .array(z.string())
     .optional()
     .describe(
-      "Shell commands to run. Defaults to config `verify` (or `afterMerge`), else typecheck and lint for the detected package manager.",
+      "Shell commands to run. Defaults to config `verify`, else typecheck and lint for the detected package manager.",
     ),
   fix: z
     .boolean()
@@ -1739,7 +1748,6 @@ async function upstreamVerify(
   let gates: VerifyGate[] =
     (commands && commands.length > 0 ? commands.map((command) => ({ command })) : null) ??
     toVerifyGates(config?.verify) ??
-    toVerifyGates(config?.afterMerge) ??
     defaultVerifyCommands(projectRoot).map((command) => ({ command }));
 
   if (fix) {
@@ -2041,7 +2049,7 @@ export const upstreamTools: ToolDef[] = [
   {
     name: "upstream_verify",
     description:
-      "Run verification gates (config `verify`/`afterMerge`, or typecheck and lint) to validate the merge result.",
+      "Run verification gates (config `verify`, or typecheck and lint) to validate the merge result.",
     schema: upstreamVerifySchema,
     handler: upstreamVerify,
   },

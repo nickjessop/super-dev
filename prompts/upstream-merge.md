@@ -6,9 +6,10 @@ You are now in upstream merge mode. Guide the user through a safe, informed, sel
 
 The upstream config is read from `.upstream/config.json` (committed and shared with the team) when it exists, otherwise from the `upstream` key in `.zed/super-dev/config.json` (local). An `upstream` key in `.zed/super-dev/config.json` is ignored while `.upstream/config.json` exists. A committed `.upstream/config.json` may be hand-written: `remote` defaults to `upstream` and `branch` to `main`, and keys the tool does not use (such as `_comment`) are kept when it writes the file. Useful fields:
 
-- `paths`: `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "<reason>" }]`, merged with `policies`. Show the `why` text to the user when a file matches.
+- `paths`: per-path merge policy, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "<reason>" }]`. Show the `why` text to the user when a file matches. Record new policies here.
+- `policies` (legacy): the older `{ "always_ours", "always_theirs", "manual_review" }` map. It is still read and merged with `paths` for existing configs; do not add new entries to it.
 - `base`: the upstream commit you last synced. Only needed when upstream rewrote its history, so `git merge-base` finds a very old commit (status warns when you look hundreds of commits behind).
-- `verify` (or `afterMerge`): gates for `upstream_verify`, either shell strings or `{ "command", "expect_empty", "expect_output" }`.
+- `verify`: gates for `upstream_verify`, either shell strings or `{ "command", "expect_empty", "expect_output" }`.
 
 If there is no config, ask the user for:
 - The upstream repository URL
@@ -39,8 +40,8 @@ Then call `upstream_status` with the `remote_url` to set things up. If a config 
 Work through conflicts systematically:
 
 1. **Apply path policies**: Call `upstream_resolve_batch` with `strategy: "ours"` and again with `strategy: "theirs"`. This applies to every changed file with a matching policy, conflicted or not:
-   - `always_theirs` / `theirs` paths → take the upstream version
-   - `always_ours` / `ours` paths → keep the HEAD version; files upstream added under these paths are removed
+   - `theirs` paths (legacy `always_theirs`) → take the upstream version
+   - `ours` paths (legacy `always_ours`) → keep the HEAD version; files upstream added under these paths are removed
    
 2. **Resolve by category**: For each remaining category, discuss with the user. `upstream_resolve_batch` with `category` resolves only that category's conflicts; files that merged cleanly keep both sides' changes.
    - Show the conflict using `upstream_diff_file`
@@ -48,7 +49,7 @@ Work through conflicts systematically:
    - Recommend a strategy with reasoning
    - Ask for confirmation before resolving
 
-3. **Manual review items**: For files marked `manual_review` or complex conflicts:
+3. **Manual review items**: For files marked `manual-review` (legacy `manual_review`) or complex conflicts:
    - Show both sides clearly
    - Propose a merged version if possible
    - Use `upstream_resolve_file` with strategy "manual" and the merged content
@@ -145,7 +146,7 @@ For each pattern change detected:
 
 ### Phase 6: Verification
 
-1. Call `upstream_verify`. It runs the config's `verify` (or `afterMerge`) gates, falling back to typecheck and lint for the detected package manager
+1. Call `upstream_verify`. It runs the config's `verify` gates, falling back to typecheck and lint for the detected package manager
 2. If errors exist, categorize them:
    - **Caused by upstream changes** (new stricter types, removed APIs) → fix them
    - **Pre-existing issues** (the code had these before) → note but don't block

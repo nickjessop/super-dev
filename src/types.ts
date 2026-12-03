@@ -64,13 +64,20 @@ export interface SpecState {
 // Upstream config (.upstream/config.json)
 // ---------------------------------------------------------------------------
 
+/**
+ * Legacy per-path policy map. Still read for existing configs; new configs
+ * should use `paths` (UpstreamPathRule[]) instead.
+ */
 export interface UpstreamPolicies {
   always_ours: string[];
   always_theirs: string[];
   manual_review: string[];
 }
 
-/** Per-path merge rule, as written in a hand-maintained .upstream/config.json. */
+/**
+ * Per-path merge rule. `paths` is the canonical way to express per-path
+ * policy in .upstream/config.json.
+ */
 export interface UpstreamPathRule {
   path: string;
   policy: "ours" | "theirs" | "manual-review";
@@ -90,10 +97,11 @@ export interface UpstreamConfig {
   remote: string;
   /** Upstream branch. Defaults to "main" when the file omits it. */
   branch: string;
+  /** Legacy form of `paths`, still read for existing configs. */
   policies: UpstreamPolicies;
   categories: Record<string, string[]>;
   reTimestampMigrations?: boolean;
-  /** Per-path rules; merged with `policies` when deciding a file's policy. */
+  /** Per-path rules. Merged with legacy `policies` when deciding a file's policy. */
   paths?: UpstreamPathRule[];
   /**
    * Last-synced upstream commit. Needed when upstream rewrote its history so
@@ -102,8 +110,6 @@ export interface UpstreamConfig {
   base?: string;
   /** Verification gates run by upstream_verify. */
   verify?: UpstreamVerifyCommand[];
-  /** Alias of `verify`, used when `verify` is absent. */
-  afterMerge?: UpstreamVerifyCommand[];
   verify_timeout_ms?: number;
   /** Directory holding SQL migrations. Defaults to "supabase/migrations". */
   migrationsDir?: string;
