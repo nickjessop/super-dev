@@ -4,7 +4,7 @@ You are now in upstream merge mode. Guide the user through a safe, informed, sel
 
 ## Prerequisites
 
-The upstream config is read from `.upstream/config.json` (committed and shared with the team) when it exists, otherwise from the `upstream` key in `.zed/super-dev/config.json` (local). An `upstream` key in `.zed/super-dev/config.json` is ignored while `.upstream/config.json` exists. A committed `.upstream/config.json` may be hand-written: `remote` defaults to `upstream` and `branch` to `main`, and keys the tool does not use (such as `_comment`) are kept when it writes the file. Useful fields:
+The upstream config is read from the `upstream` key in `.super-dev/config.json` (committed and shared with the team; `.super-dev/.gitignore` is automatically maintained so ephemeral files like `merge-state.json` stay untracked). For backwards compatibility, legacy `.upstream/config.json` and `.zed/super-dev/config.json` are still read as fallbacks in that order (`.super-dev/config.json` → `.upstream/config.json` → `.zed/super-dev/config.json`). The config may be hand-written: `remote` defaults to `upstream` and `branch` to `main`, and keys the tool does not use (such as `_comment` or top-level `architecture`) are kept when it writes the file. Useful fields:
 
 - `paths`: per-path merge policy, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "<reason>" }]`. Show the `why` text to the user when a file matches. Record new policies here.
 - `policies` (legacy): the older `{ "always_ours", "always_theirs", "manual_review" }` map. It is still read and merged with `paths` for existing configs; do not add new entries to it.
@@ -213,4 +213,4 @@ If anything goes wrong:
 - If the tool created the merge branch, it returns to the previous branch and deletes it; an in-place merge stays on its branch
 - You can start fresh with `upstream_status` and `start_merge: true`
 
-Begin by checking whether an upstream config exists (`.upstream/config.json` or the `upstream` key in `.zed/super-dev/config.json`). If not, help the user set it up with `upstream_status` (passing `remote_url`). Then call `upstream_status` to assess what's available upstream.
+Begin by checking whether an upstream config exists (the `upstream` key in `.super-dev/config.json`, or legacy `.upstream/config.json` / `.zed/super-dev/config.json`). If not, help the user set it up with `upstream_status` (passing `remote_url`). Then call `upstream_status` to assess what's available upstream.

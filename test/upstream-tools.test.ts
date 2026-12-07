@@ -17,8 +17,10 @@ import {
 import {
   saveSuperDevConfig,
   loadSuperDevConfig,
+  getSuperDevDir,
+  getSuperDevGitignorePath,
   getZedSuperDevDir,
-  getLegacySuperDevDir,
+  SUPER_DEV_GITIGNORE_ENTRIES,
 } from "../src/lib/settings.js";
 import type { UpstreamConfig, MergeState } from "../src/types.js";
 
@@ -65,10 +67,27 @@ test("loadConfig returns null when no configuration files exist", () => {
   }
 });
 
-test("loadConfig loads from .zed/super-dev/config.json when upstream key is present", () => {
+test("loadConfig loads from .super-dev/config.json when upstream key is present", () => {
   const { root, cleanup } = createTempProject();
   try {
     saveSuperDevConfig(root, { upstream: mockConfig });
+    const loaded = loadConfig(root);
+    assert.deepEqual(loaded, mockConfig);
+    assert.ok(existsSync(join(getSuperDevDir(root), "config.json")));
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadConfig falls back to legacy .upstream/config.json when .super-dev/config.json lacks upstream key", () => {
+  const { root, cleanup } = createTempProject();
+  try {
+    saveSuperDevConfig(root, { architecture: { source: "docs/architecture" } });
+
+    const upstreamDir = join(root, ".upstream");
+    mkdirSync(upstreamDir, { recursive: true });
+    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(mockConfig, null, 2) + "\n");
+
     const loaded = loadConfig(root);
     assert.deepEqual(loaded, mockConfig);
   } finally {
@@ -76,14 +95,28 @@ test("loadConfig loads from .zed/super-dev/config.json when upstream key is pres
   }
 });
 
-test("loadConfig falls back to legacy .super-dev/config.json", () => {
+test("loadConfig falls back to legacy .upstream/config.json when neither .super-dev nor .zed exists", () => {
   const { root, cleanup } = createTempProject();
   try {
-    const legacyDir = getLegacySuperDevDir(root);
-    mkdirSync(legacyDir, { recursive: true });
+    const upstreamDir = join(root, ".upstream");
+    mkdirSync(upstreamDir, { recursive: true });
+    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(mockConfig, null, 2) + "\n");
+
+    const loaded = loadConfig(root);
+    assert.deepEqual(loaded, mockConfig);
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadConfig falls back to legacy .zed/super-dev/config.json when .super-dev and .upstream are absent", () => {
+  const { root, cleanup } = createTempProject();
+  try {
+    const zedDir = getZedSuperDevDir(root);
+    mkdirSync(zedDir, { recursive: true });
     writeFileSync(
-      join(legacyDir, "config.json"),
-      JSON.stringify({ upstream: mockConfig }, null, 2) + "\n"
+      join(zedDir, "config.json"),
+      JSON.stringify({ upstream: mockConfig }, null, 2) + "\n",
     );
 
     const loaded = loadConfig(root);
@@ -93,164 +126,115 @@ test("loadConfig falls back to legacy .super-dev/config.json", () => {
   }
 });
 
-test("loadConfig prioritizes .zed/super-dev/config.json over .super-dev/config.json", () => {
+test("loadConfig resolution order: .super-dev/config.json > .upstream/config.json > .zed/super-dev/config.json", () => {
   const { root, cleanup } = createTempProject();
   try {
-    const zedConfig: UpstreamConfig = { ...mockConfig, branch: "zed-branch" };
-    const legacySuperDevConfig: UpstreamConfig = { ...mockConfig, branch: "legacy-super-dev-branch" };
+    const primaryConfig: UpstreamConfig = { ...mockConfig, branch: "primary-branch" };
+    const upstreamConfig: UpstreamConfig = { ...mockConfig, branch: "legacy-upstream-branch" };
+    const zedConfig: UpstreamConfig = { ...mockConfig, branch: "legacy-zed-branch" };
 
+    // 1. Only .zed/super-dev/config.json
     const zedDir = getZedSuperDevDir(root);
     mkdirSync(zedDir, { recursive: true });
-    writeFileSync(join(zedDir, "config.json"), JSON.stringify({ upstream: zedConfig }, null, 2));
+    writeFileSync(join(zedDir, "config.json"), JSON.stringify({ upstream: zedConfig }, null, 2) + "\n");
+    assert.equal(loadConfig(root)?.branch, "legacy-zed-branch");
 
-    const legacyDir = getLegacySuperDevDir(root);
-    mkdirSync(legacyDir, { recursive: true });
-    writeFileSync(join(legacyDir, "config.json"), JSON.stringify({ upstream: legacySuperDevConfig }, null, 2));
-
-    const loaded = loadConfig(root);
-    assert.equal(loaded?.branch, "zed-branch");
-  } finally {
-    cleanup();
-  }
-});
-
-test("loadConfig falls back to .upstream/config.json when .zed/super-dev/config.json lacks upstream key", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    // Write .zed/super-dev/config.json with only architecture
-    saveSuperDevConfig(root, { architecture: { source: "docs/architecture" } });
-
-    // Write .upstream/config.json
+    // 2. Add .upstream/config.json -> takes precedence over .zed/super-dev/config.json
     const upstreamDir = join(root, ".upstream");
     mkdirSync(upstreamDir, { recursive: true });
-    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(mockConfig, null, 2) + "\n");
+    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(upstreamConfig, null, 2) + "\n");
+    assert.equal(loadConfig(root)?.branch, "legacy-upstream-branch");
 
-    const loaded = loadConfig(root);
-    assert.deepEqual(loaded, mockConfig);
+    // 3. Add .super-dev/config.json -> takes precedence over both legacy locations
+    saveSuperDevConfig(root, { upstream: primaryConfig });
+    assert.equal(loadConfig(root)?.branch, "primary-branch");
   } finally {
     cleanup();
   }
 });
 
-test("loadConfig falls back to .upstream/config.json when neither .zed nor .super-dev exists", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    const upstreamDir = join(root, ".upstream");
-    mkdirSync(upstreamDir, { recursive: true });
-    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(mockConfig, null, 2) + "\n");
-
-    const loaded = loadConfig(root);
-    assert.deepEqual(loaded, mockConfig);
-  } finally {
-    cleanup();
-  }
-});
-
-test("loadConfig prioritizes .upstream/config.json over a .zed/super-dev/config.json upstream key", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    const zedConfig: UpstreamConfig = { ...mockConfig, branch: "zed-branch" };
-    const legacyConfig: UpstreamConfig = { ...mockConfig, branch: "legacy-branch" };
-
-    saveSuperDevConfig(root, { upstream: zedConfig });
-
-    const upstreamDir = join(root, ".upstream");
-    mkdirSync(upstreamDir, { recursive: true });
-    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify(legacyConfig, null, 2) + "\n");
-
-    const loaded = loadConfig(root);
-    assert.equal(loaded?.branch, "legacy-branch");
-  } finally {
-    cleanup();
-  }
-});
-
-test("loadConfig uses the .zed/super-dev/config.json upstream key when .upstream/config.json is absent", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    saveSuperDevConfig(root, { upstream: { ...mockConfig, branch: "zed-branch" } });
-    assert.equal(loadConfig(root)?.branch, "zed-branch");
-  } finally {
-    cleanup();
-  }
-});
-
-test("loadConfig falls back to legacy root .upstream.json and migrates", () => {
+test("loadConfig falls back to legacy root .upstream.json and migrates to .super-dev/config.json", () => {
   const { root, cleanup } = createTempProject();
   try {
     writeFileSync(join(root, ".upstream.json"), JSON.stringify(mockConfig, null, 2) + "\n");
     const loaded = loadConfig(root);
     assert.deepEqual(loaded, mockConfig);
-    // Root file should be migrated (removed)
     assert.equal(existsSync(join(root, ".upstream.json")), false);
+    assert.ok(existsSync(join(getSuperDevDir(root), "config.json")));
+    assert.ok(existsSync(getSuperDevGitignorePath(root)));
   } finally {
     cleanup();
   }
 });
 
-test("saveConfig saves to .zed/super-dev/config.json by default and preserves existing settings", () => {
+test("saveConfig writes to .super-dev/config.json by default, preserves settings, manages .super-dev/.gitignore, and does not touch root .gitignore", () => {
   const { root, cleanup } = createTempProject();
   try {
     writeFileSync(join(root, ".gitignore"), "node_modules/\n");
     saveSuperDevConfig(root, { architecture: { source: "custom/arch", reference: "CUSTOM.md" } });
 
-    saveConfig(root, mockConfig);
+    const written = saveConfig(root, mockConfig);
+    assert.equal(written, join(".super-dev", "config.json"));
 
     const superDevConfig = loadSuperDevConfig(root);
     assert.deepEqual(superDevConfig.upstream, mockConfig);
     assert.equal(superDevConfig.architecture?.source, "custom/arch");
 
-    // Check .gitignore was updated with .zed/
-    const gitignoreContent = readFileSync(join(root, ".gitignore"), "utf-8");
-    assert.ok(gitignoreContent.includes(".zed/"));
+    // Root .gitignore must remain untouched
+    const rootGitignore = readFileSync(join(root, ".gitignore"), "utf-8");
+    assert.equal(rootGitignore, "node_modules/\n");
 
-    // Saved to .zed/super-dev/config.json
-    assert.ok(existsSync(join(getZedSuperDevDir(root), "config.json")));
+    // .super-dev/.gitignore must exist with ephemeral entries
+    const superDevGitignore = readFileSync(getSuperDevGitignorePath(root), "utf-8");
+    for (const entry of SUPER_DEV_GITIGNORE_ENTRIES) {
+      assert.ok(superDevGitignore.includes(entry), `expected .super-dev/.gitignore to contain ${entry}`);
+    }
 
-    // Legacy .upstream/ directory should not have been created
+    // Legacy directories should not have been created
+    assert.equal(existsSync(join(root, ".zed")), false);
     assert.equal(existsSync(join(root, ".upstream")), false);
   } finally {
     cleanup();
   }
 });
 
-test("saveConfig preserves existing .super-dev/config.json if already in use", () => {
+test("saveConfig updates legacy .upstream/config.json in place when it exists without an upstream section in .super-dev/config.json", () => {
   const { root, cleanup } = createTempProject();
   try {
-    const legacyDir = getLegacySuperDevDir(root);
-    mkdirSync(legacyDir, { recursive: true });
+    const upstreamDir = join(root, ".upstream");
+    mkdirSync(upstreamDir, { recursive: true });
     writeFileSync(
-      join(legacyDir, "config.json"),
-      JSON.stringify({ architecture: { source: "legacy/arch" } }, null, 2) + "\n"
+      join(upstreamDir, "config.json"),
+      JSON.stringify({ _comment: ["keep me"], paths: [] }, null, 2) + "\n",
     );
 
-    saveConfig(root, mockConfig);
+    const written = saveConfig(root, mockConfig);
+    assert.equal(written, join(".upstream", "config.json"));
 
-    const config = loadSuperDevConfig(root);
-    assert.deepEqual(config.upstream, mockConfig);
-    assert.equal(config.architecture?.source, "legacy/arch");
-    assert.ok(existsSync(join(legacyDir, "config.json")));
+    const sharedContent = JSON.parse(readFileSync(join(upstreamDir, "config.json"), "utf-8"));
+    assert.deepEqual(sharedContent._comment, ["keep me"]);
+    assert.equal(sharedContent.remote, mockConfig.remote);
+    assert.equal(sharedContent.branch, mockConfig.branch);
+
+    // No shadowing upstream key created in .super-dev/config.json or .zed/
+    assert.equal(existsSync(join(getSuperDevDir(root), "config.json")), false);
+    assert.equal(existsSync(join(root, ".zed")), false);
   } finally {
     cleanup();
   }
 });
 
-test("saveConfig writes only to .upstream/config.json when the .upstream/ directory exists", () => {
+test("saveConfig writes to .super-dev/config.json when .super-dev/config.json already has an upstream section even if .upstream/config.json exists", () => {
   const { root, cleanup } = createTempProject();
   try {
+    saveSuperDevConfig(root, { upstream: { ...mockConfig, branch: "old" } });
     const upstreamDir = join(root, ".upstream");
     mkdirSync(upstreamDir, { recursive: true });
+    writeFileSync(join(upstreamDir, "config.json"), JSON.stringify({ branch: "legacy" }, null, 2) + "\n");
 
-    const written = saveConfig(root, mockConfig);
-    assert.equal(written, join(".upstream", "config.json"));
-
-    // The committed file is the source of truth
-    const sharedContent = JSON.parse(readFileSync(join(upstreamDir, "config.json"), "utf-8"));
-    assert.deepEqual(sharedContent, mockConfig);
-
-    // No shadowing upstream key in .zed/super-dev/config.json
-    assert.equal(loadSuperDevConfig(root).upstream, undefined);
-    assert.equal(existsSync(join(getZedSuperDevDir(root), "config.json")), false);
+    const written = saveConfig(root, { branch: "new" });
+    assert.equal(written, join(".super-dev", "config.json"));
+    assert.equal(loadConfig(root)?.branch, "new");
   } finally {
     cleanup();
   }
@@ -265,12 +249,12 @@ test("loadMergeState returns null when no state exists", () => {
   }
 });
 
-test("loadMergeState loads from .zed/super-dev/upstream-merge-state.json", () => {
+test("loadMergeState loads from primary .super-dev/merge-state.json", () => {
   const { root, cleanup } = createTempProject();
   try {
-    const zedDir = getZedSuperDevDir(root);
-    mkdirSync(zedDir, { recursive: true });
-    writeFileSync(join(zedDir, "upstream-merge-state.json"), JSON.stringify(mockMergeState, null, 2) + "\n");
+    const superDevDir = getSuperDevDir(root);
+    mkdirSync(superDevDir, { recursive: true });
+    writeFileSync(getSuperDevMergeStatePath(root), JSON.stringify(mockMergeState, null, 2) + "\n");
 
     const loaded = loadMergeState(root);
     assert.deepEqual(loaded, mockMergeState);
@@ -279,21 +263,7 @@ test("loadMergeState loads from .zed/super-dev/upstream-merge-state.json", () =>
   }
 });
 
-test("loadMergeState falls back to legacy .super-dev/upstream-merge-state.json", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    const legacyDir = getLegacySuperDevDir(root);
-    mkdirSync(legacyDir, { recursive: true });
-    writeFileSync(join(legacyDir, "upstream-merge-state.json"), JSON.stringify(mockMergeState, null, 2) + "\n");
-
-    const loaded = loadMergeState(root);
-    assert.deepEqual(loaded, mockMergeState);
-  } finally {
-    cleanup();
-  }
-});
-
-test("loadMergeState falls back to .upstream/merge-state.json", () => {
+test("loadMergeState falls back to legacy .upstream/merge-state.json", () => {
   const { root, cleanup } = createTempProject();
   try {
     const legacyPath = getLegacyMergeStatePath(root);
@@ -307,93 +277,66 @@ test("loadMergeState falls back to .upstream/merge-state.json", () => {
   }
 });
 
-test("loadMergeState prioritizes .zed/super-dev over legacy .super-dev and .upstream", () => {
+test("loadMergeState falls back to legacy .zed/super-dev/upstream-merge-state.json", () => {
   const { root, cleanup } = createTempProject();
   try {
-    const stateZed: MergeState = { ...mockMergeState, branch: "zed-merge" };
-    const stateLegacySuper: MergeState = { ...mockMergeState, branch: "superdev-merge" };
+    const zedDir = getZedSuperDevDir(root);
+    mkdirSync(zedDir, { recursive: true });
+    writeFileSync(join(zedDir, "upstream-merge-state.json"), JSON.stringify(mockMergeState, null, 2) + "\n");
+
+    const loaded = loadMergeState(root);
+    assert.deepEqual(loaded, mockMergeState);
+  } finally {
+    cleanup();
+  }
+});
+
+test("loadMergeState prioritizes .super-dev/merge-state.json over legacy locations", () => {
+  const { root, cleanup } = createTempProject();
+  try {
+    const statePrimary: MergeState = { ...mockMergeState, branch: "primary-merge" };
     const stateUpstream: MergeState = { ...mockMergeState, branch: "upstream-merge" };
+    const stateZed: MergeState = { ...mockMergeState, branch: "zed-merge" };
+
+    mkdirSync(getSuperDevDir(root), { recursive: true });
+    writeFileSync(getSuperDevMergeStatePath(root), JSON.stringify(statePrimary, null, 2) + "\n");
+
+    mkdirSync(join(root, ".upstream"), { recursive: true });
+    writeFileSync(getLegacyMergeStatePath(root), JSON.stringify(stateUpstream, null, 2) + "\n");
 
     const zedDir = getZedSuperDevDir(root);
     mkdirSync(zedDir, { recursive: true });
     writeFileSync(join(zedDir, "upstream-merge-state.json"), JSON.stringify(stateZed, null, 2) + "\n");
 
-    const legacySuperDir = getLegacySuperDevDir(root);
-    mkdirSync(legacySuperDir, { recursive: true });
-    writeFileSync(join(legacySuperDir, "upstream-merge-state.json"), JSON.stringify(stateLegacySuper, null, 2) + "\n");
-
-    mkdirSync(join(root, ".upstream"), { recursive: true });
-    writeFileSync(getLegacyMergeStatePath(root), JSON.stringify(stateUpstream, null, 2) + "\n");
-
     const loaded = loadMergeState(root);
-    assert.equal(loaded?.branch, "zed-merge");
+    assert.equal(loaded?.branch, "primary-merge");
   } finally {
     cleanup();
   }
 });
 
-test("saveMergeState saves to .zed/super-dev/upstream-merge-state.json when no legacy dir exists", () => {
+test("saveMergeState writes to .super-dev/merge-state.json, maintains .super-dev/.gitignore, and does not touch root .gitignore or .upstream/", () => {
   const { root, cleanup } = createTempProject();
   try {
     writeFileSync(join(root, ".gitignore"), "node_modules/\n");
     saveMergeState(root, mockMergeState);
 
-    const zedPath = join(getZedSuperDevDir(root), "upstream-merge-state.json");
-    assert.ok(existsSync(zedPath));
-    const loaded = JSON.parse(readFileSync(zedPath, "utf-8"));
+    const statePath = getSuperDevMergeStatePath(root);
+    assert.equal(statePath, join(root, ".super-dev", "merge-state.json"));
+    assert.ok(existsSync(statePath));
+    const loaded = JSON.parse(readFileSync(statePath, "utf-8"));
     assert.deepEqual(loaded, mockMergeState);
 
-    // .gitignore should include .zed/
-    const gitignoreContent = readFileSync(join(root, ".gitignore"), "utf-8");
-    assert.ok(gitignoreContent.includes(".zed/"));
+    // .super-dev/.gitignore must ignore merge-state.json
+    const superDevGitignore = readFileSync(getSuperDevGitignorePath(root), "utf-8");
+    assert.ok(superDevGitignore.includes("merge-state.json"));
 
-    // .upstream/ should not exist
+    // Root .gitignore must not be modified
+    assert.equal(readFileSync(join(root, ".gitignore"), "utf-8"), "node_modules/\n");
+
+    // Legacy directories must not be created
+    assert.equal(existsSync(join(root, ".zed")), false);
     assert.equal(existsSync(join(root, ".upstream")), false);
-  } finally {
-    cleanup();
-  }
-});
-
-test("saveMergeState falls back to .upstream/merge-state.json when legacy dir exists", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    const legacyDir = join(root, ".upstream");
-    mkdirSync(legacyDir, { recursive: true });
-
-    saveMergeState(root, mockMergeState);
-
-    const legacyPath = getLegacyMergeStatePath(root);
-    assert.ok(existsSync(legacyPath));
-    const loaded = JSON.parse(readFileSync(legacyPath, "utf-8"));
-    assert.deepEqual(loaded, mockMergeState);
-
-    // .upstream/.gitignore should be created
-    assert.ok(existsSync(join(legacyDir, ".gitignore")));
-
-    // .zed/super-dev/upstream-merge-state.json should not exist
-    assert.equal(existsSync(join(getZedSuperDevDir(root), "upstream-merge-state.json")), false);
-  } finally {
-    cleanup();
-  }
-});
-
-test("saveMergeState preserves .zed state if it already exists even if .upstream dir exists", () => {
-  const { root, cleanup } = createTempProject();
-  try {
-    const zedDir = getZedSuperDevDir(root);
-    mkdirSync(zedDir, { recursive: true });
-    const zedPath = join(zedDir, "upstream-merge-state.json");
-    writeFileSync(zedPath, JSON.stringify(mockMergeState, null, 2) + "\n");
-
-    const legacyDir = join(root, ".upstream");
-    mkdirSync(legacyDir, { recursive: true });
-
-    const updatedState: MergeState = { ...mockMergeState, branch: "updated-branch" };
-    saveMergeState(root, updatedState);
-
-    const loaded = JSON.parse(readFileSync(zedPath, "utf-8"));
-    assert.equal(loaded.branch, "updated-branch");
-    assert.equal(existsSync(getLegacyMergeStatePath(root)), false);
   } finally {
     cleanup();
   }
@@ -402,33 +345,33 @@ test("saveMergeState preserves .zed state if it already exists even if .upstream
 test("removeMergeState and clearMergeState clean up all merge state locations", () => {
   const { root, cleanup } = createTempProject();
   try {
+    const superDevDir = getSuperDevDir(root);
     const zedDir = getZedSuperDevDir(root);
-    const legacySuperDir = getLegacySuperDevDir(root);
+    mkdirSync(superDevDir, { recursive: true });
     mkdirSync(zedDir, { recursive: true });
-    mkdirSync(legacySuperDir, { recursive: true });
     mkdirSync(join(root, ".upstream"), { recursive: true });
 
+    const primaryPath = getSuperDevMergeStatePath(root);
+    const oldSuperPath = join(superDevDir, "upstream-merge-state.json");
     const zedPath = join(zedDir, "upstream-merge-state.json");
-    const legacySuperPath = join(legacySuperDir, "upstream-merge-state.json");
     const legacyUpstreamPath = getLegacyMergeStatePath(root);
     const rootLegacyPath = join(root, ".upstream-merge-state.json");
 
-    writeFileSync(zedPath, JSON.stringify(mockMergeState));
-    writeFileSync(legacySuperPath, JSON.stringify(mockMergeState));
-    writeFileSync(legacyUpstreamPath, JSON.stringify(mockMergeState));
-    writeFileSync(rootLegacyPath, JSON.stringify(mockMergeState));
-
-    assert.ok(existsSync(zedPath));
-    assert.ok(existsSync(legacySuperPath));
-    assert.ok(existsSync(legacyUpstreamPath));
-    assert.ok(existsSync(rootLegacyPath));
+    for (const p of [primaryPath, oldSuperPath, zedPath, legacyUpstreamPath, rootLegacyPath]) {
+      writeFileSync(p, JSON.stringify(mockMergeState));
+      assert.ok(existsSync(p));
+    }
 
     removeMergeState(root);
 
-    assert.equal(existsSync(zedPath), false);
-    assert.equal(existsSync(legacySuperPath), false);
-    assert.equal(existsSync(legacyUpstreamPath), false);
-    assert.equal(existsSync(rootLegacyPath), false);
+    for (const p of [primaryPath, oldSuperPath, zedPath, legacyUpstreamPath, rootLegacyPath]) {
+      assert.equal(existsSync(p), false, `expected ${p} to be removed`);
+    }
+
+    // Verify alias clearMergeState works too
+    writeFileSync(primaryPath, JSON.stringify(mockMergeState));
+    clearMergeState(root);
+    assert.equal(existsSync(primaryPath), false);
   } finally {
     cleanup();
   }

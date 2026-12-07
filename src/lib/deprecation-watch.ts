@@ -15,18 +15,26 @@ import type {
   DeprecationWatchOptions,
   DeprecationWatcher,
 } from "../types.js";
+import { ensureSuperDevGitignore, getFlagsFilePath } from "./settings.js";
 
 const CLIENTS_KNOWN_TO_LACK_RESOURCES = new Set<string>();
+const LEGACY_FLAGS_FILE = ".super-dev-flags.json";
 
-function flagFile(projectRoot: string): string {
-  return join(projectRoot, ".super-dev-flags.json");
+function legacyFlagFile(projectRoot: string): string {
+  return join(projectRoot, LEGACY_FLAGS_FILE);
 }
 
 function readFlags(projectRoot: string): DeprecationFlags {
   try {
-    const f = flagFile(projectRoot);
-    if (!existsSync(f)) return {};
-    return JSON.parse(readFileSync(f, "utf-8")) as DeprecationFlags;
+    const primary = getFlagsFilePath(projectRoot);
+    if (existsSync(primary)) {
+      return JSON.parse(readFileSync(primary, "utf-8")) as DeprecationFlags;
+    }
+    const legacy = legacyFlagFile(projectRoot);
+    if (existsSync(legacy)) {
+      return JSON.parse(readFileSync(legacy, "utf-8")) as DeprecationFlags;
+    }
+    return {};
   } catch {
     return {};
   }
@@ -34,8 +42,9 @@ function readFlags(projectRoot: string): DeprecationFlags {
 
 function writeFlags(projectRoot: string, flags: DeprecationFlags): void {
   try {
-    const f = flagFile(projectRoot);
+    const f = getFlagsFilePath(projectRoot);
     mkdirSync(dirname(f), { recursive: true });
+    ensureSuperDevGitignore(projectRoot);
     writeFileSync(f, JSON.stringify(flags, null, 2) + "\n");
   } catch {
     // best effort; don't crash the server over flag persistence

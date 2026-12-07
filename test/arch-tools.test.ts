@@ -540,16 +540,17 @@ test("Task 1.1: archViewHandler handles listen, reply, end stubs cleanly while p
   }
 });
 
-test("Task 1.2: loadComments and saveComments handle caching and disk persistence to .zed/super-dev/comments/<doc>.json", () => {
+test("Task 1.2: loadComments and saveComments handle caching, disk persistence to .super-dev/comments/<doc>.json, and legacy .zed/super-dev/comments/ fallback", () => {
   const { root, cleanup } = createTempProject();
   try {
     clearCommentCache();
+    writeFileSync(join(root, ".gitignore"), "node_modules/\n", "utf-8");
 
     // 1. Loading comments for a new/empty document returns empty array
     const emptyThreads = loadComments(root, "overview.md");
     assert.deepEqual(emptyThreads, []);
 
-    // 2. Saving comments persists to .zed/super-dev/comments/<doc>.json
+    // 2. Saving comments persists to .super-dev/comments/<doc>.json
     const sampleThread: CommentThread = {
       id: "thread-1",
       doc: "overview.md",
@@ -571,11 +572,15 @@ test("Task 1.2: loadComments and saveComments handle caching and disk persistenc
 
     saveComments(root, "overview.md", [sampleThread]);
 
-    // Check disk file existence
+    // Check disk file existence in .super-dev/comments/ and .super-dev/.gitignore
     const commentsDir = getCommentsDir(root);
+    assert.equal(commentsDir, join(root, ".super-dev", "comments"));
     assert.ok(existsSync(commentsDir), "comments directory must exist");
     const expectedFilePath = getCommentFilePath(root, "overview.md");
     assert.ok(existsSync(expectedFilePath), "overview comment file must exist on disk");
+    assert.ok(existsSync(join(root, ".super-dev", ".gitignore")), ".super-dev/.gitignore must be created");
+    assert.ok(readFileSync(join(root, ".super-dev", ".gitignore"), "utf-8").includes("comments/"));
+    assert.equal(readFileSync(join(root, ".gitignore"), "utf-8"), "node_modules/\n", "root .gitignore must not be modified");
 
     const fileContent = readFileSync(expectedFilePath, "utf-8");
     assert.ok(fileContent.endsWith("\n"), "file should end with newline");
@@ -603,13 +608,23 @@ test("Task 1.2: loadComments and saveComments handle caching and disk persistenc
     assert.strictEqual(loadedFromDisk[0].id, "thread-1");
     assert.ok(activeCommentThreads.has("overview.md"));
 
-    // 6. Graceful handling of corrupted JSON file on disk
+    // 6. Legacy fallback: reads from .zed/super-dev/comments/<doc>.json when not in .super-dev/comments/
+    const legacyDir = join(root, ".zed", "super-dev", "comments");
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyThread: CommentThread = { ...sampleThread, id: "legacy-thread-1", doc: "legacy.md" };
+    writeFileSync(join(legacyDir, "legacy.md.json"), JSON.stringify([legacyThread], null, 2) + "\n", "utf-8");
+    clearCommentCache();
+    const loadedLegacy = loadComments(root, "legacy.md");
+    assert.strictEqual(loadedLegacy.length, 1);
+    assert.strictEqual(loadedLegacy[0].id, "legacy-thread-1");
+
+    // 7. Graceful handling of corrupted JSON file on disk
     writeFileSync(expectedFilePath, "{ not valid json !!!", "utf-8");
     clearCommentCache();
     const loadedCorrupt = loadComments(root, "overview.md");
     assert.deepEqual(loadedCorrupt, [], "Corrupted JSON should return empty array without throwing");
 
-    // 7. Graceful handling of disk errors (e.g. unwritable location)
+    // 8. Graceful handling of disk errors (e.g. unwritable location)
     assert.doesNotThrow(() => {
       saveComments("/dev/null/forbidden/path", "doc.md", [sampleThread]);
     });

@@ -14,7 +14,12 @@ import {
   validateConfig,
   normalizeConfig,
 } from "../src/lib/upstream-tools.js";
-import { getZedSuperDevDir } from "../src/lib/settings.js";
+import {
+  getSuperDevDir,
+  getSuperDevGitignorePath,
+  getZedSuperDevDir,
+  SUPER_DEV_GITIGNORE_ENTRIES,
+} from "../src/lib/settings.js";
 import type { ToolResult } from "../src/types.js";
 
 // Keep the developer's global git config (hooks, signing, aliases) out of the fixtures.
@@ -603,7 +608,7 @@ test("abort after a recorded-base merge with conflicts restores the fork exactly
     assert.equal(g(fx.fork, "branch", "--list", "sync"), "");
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
     assert.equal(g(fx.fork, "ls-files", "-u"), "");
-    // Only the tool's own untracked .upstream/.gitignore remains.
+    // Only the tool's own untracked .super-dev/.gitignore remains.
     assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
     assert.equal(existsSync(join(fx.fork, ".git", "MERGE_HEAD")), false);
     assert.equal(readFileSync(join(fx.fork, "shared.txt"), "utf-8"), "line1-fork\nline2\nline3\n");
@@ -890,4 +895,124 @@ test("validateConfig rejects artifact globs that would match nothing", () => {
     assert.match(problem ?? "", /"artifacts"/, JSON.stringify(artifacts));
   }
   assert.equal(validateConfig(normalizeConfig({ artifacts: "./out/**/*-diff.png" })), null);
+});
+
+test("init with remote_url on a fresh repo creates .super-dev/config.json and .super-dev/.gitignore without modifying root .gitignore", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    initRepo(root);
+    writeFileSync(join(root, ".gitignore"), "node_modules/\n");
+
+    const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
+    assert.equal(result.isError, undefined, text(result));
+    assert.match(text(result), /\.super-dev[/\\]config\.json/);
+
+    const configPath = join(getSuperDevDir(root), "config.json");
+    assert.ok(existsSync(configPath));
+    const saved = JSON.parse(readFileSync(configPath, "utf-8"));
+    assert.equal(saved.upstream.remote, "upstream");
+    assert.equal(saved.upstream.branch, "main");
+    assert.deepEqual(saved.upstream.paths, []);
+
+    const superDevGitignore = readFileSync(getSuperDevGitignorePath(root), "utf-8");
+    for (const entry of SUPER_DEV_GITIGNORE_ENTRIES) {
+      assert.ok(superDevGitignore.includes(entry));
+    }
+
+    assert.equal(readFileSync(join(root, ".gitignore"), "utf-8"), "node_modules/\n");
+    assert.equal(existsSync(join(root, ".zed")), false);
+    assert.equal(existsSync(join(root, ".upstream")), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("init with remote_url preserves hand-written keys in .super-dev/config.json", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    initRepo(root);
+    mkdirSync(getSuperDevDir(root), { recursive: true });
+    const configPath = join(getSuperDevDir(root), "config.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          architecture: { source: "docs/arch", reference: "AGENTS.md" },
+          upstream: handWrittenConfig,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
+    assert.equal(result.isError, undefined, text(result));
+
+    const saved = JSON.parse(readFileSync(configPath, "utf-8"));
+    assert.deepEqual(saved.architecture, { source: "docs/arch", reference: "AGENTS.md" });
+    assert.deepEqual(saved.upstream._comment, handWrittenConfig._comment);
+    assert.deepEqual(saved.upstream.paths, handWrittenConfig.paths);
+    assert.deepEqual(saved.upstream.verify, handWrittenConfig.verify);
+    assert.equal(saved.upstream.remote, "upstream");
+    assert.equal(saved.upstream.branch, "main");
+  } finally {
+    cleanup();
+  }
+});
+
+test("committed .super-dev/config.json and .super-dev/.gitignore keep git status clean across start_merge and upstream_complete", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    const up = join(root, "up");
+    const fork = join(root, "fork");
+    initRepo(up);
+    commitFiles(up, { "base.txt": "base\n" }, "initial");
+    g(root, "clone", "-q", "-o", "upstream", up, fork);
+    configureRepo(fork);
+
+    commitFiles(
+      fork,
+      {
+        ".gitignore": "node_modules/\n",
+        ".super-dev/config.json":
+          JSON.stringify(
+            {
+              upstream: {
+                remote: "upstream",
+                branch: "main",
+                paths: [],
+              },
+            },
+            null,
+            2,
+          ) + "\n",
+        ".super-dev/.gitignore": SUPER_DEV_GITIGNORE_ENTRIES.join("\n") + "\n",
+        "mine.txt": "mine\n",
+      },
+      "commit .super-dev config and gitignore",
+    );
+
+    commitFiles(up, { "up.txt": "up\n" }, "upstream change");
+
+    assert.equal(g(fork, "status", "--porcelain"), "", "clean before start_merge");
+
+    const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fork);
+    assert.equal(started.isError, undefined, text(started));
+
+    // Merge state exists at .super-dev/merge-state.json and is ignored by .super-dev/.gitignore
+    assert.ok(existsSync(join(fork, ".super-dev", "merge-state.json")));
+    // No untracked files (only the staged merge change up.txt)
+    assert.equal(g(fork, "status", "--porcelain"), "A  up.txt");
+    assert.equal(readFileSync(join(fork, ".gitignore"), "utf-8"), "node_modules/\n");
+    assert.equal(existsSync(join(fork, ".zed")), false);
+    assert.equal(existsSync(join(fork, ".upstream")), false);
+
+    const done = await call("upstream_complete", { message: "chore: sync upstream" }, fork);
+    assert.equal(done.isError, undefined, text(done));
+
+    assert.equal(existsSync(join(fork, ".super-dev", "merge-state.json")), false);
+    assert.equal(g(fork, "status", "--porcelain"), "", "completely clean after upstream_complete");
+  } finally {
+    cleanup();
+  }
 });

@@ -22,7 +22,12 @@ import type {
   ArchitectureDiscussionRecord,
 } from "../types.js";
 import { ok, err } from "../types.js";
-import { getArchConfig, getCommentsDir, ensureGitignored } from "./settings.js";
+import {
+  getArchConfig,
+  getCommentsDir,
+  getLegacyCommentsDir,
+  ensureSuperDevGitignore,
+} from "./settings.js";
 
 export type {
   ArchitectureDiagram,
@@ -42,7 +47,7 @@ export type {
 export { getCommentsDir };
 
 // ---------------------------------------------------------------------------
-// Live Comment Discussion Cache & Storage (.zed/super-dev/comments/<doc>.json)
+// Live Comment Discussion Cache & Storage (.super-dev/comments/<doc>.json)
 // ---------------------------------------------------------------------------
 
 /**
@@ -72,7 +77,8 @@ export function getCommentFilePath(projectRoot: string, doc: string): string {
 /**
  * Loads comment threads for a given document.
  * 1. Returns from in-memory cache if already loaded.
- * 2. Otherwise reads from `<projectRoot>/.zed/super-dev/comments/<doc>.json`.
+ * 2. Otherwise reads from `<projectRoot>/.super-dev/comments/<doc>.json`
+ *    (with read fallback to legacy `<projectRoot>/.zed/super-dev/comments/<doc>.json`).
  * If missing, invalid JSON, or upon any I/O error, returns empty array without throwing.
  */
 export function loadComments(projectRoot: string, doc: string): CommentThread[] {
@@ -82,14 +88,22 @@ export function loadComments(projectRoot: string, doc: string): CommentThread[] 
       return Array.from(cached.values());
     }
 
-    const commentsDir = getCommentsDir(projectRoot);
-    const candidateFiles = [getCommentFilePath(projectRoot, doc)];
     const base = path.basename(doc);
-    if (base.endsWith(".md")) {
-      candidateFiles.push(path.join(commentsDir, `${base.slice(0, -3)}.json`));
-    } else if (!base.endsWith(".json")) {
-      candidateFiles.push(path.join(commentsDir, `${base}.md.json`));
-    }
+    const buildCandidates = (dir: string): string[] => {
+      const filename = base.endsWith(".json") ? base : `${base}.json`;
+      const candidates = [path.join(dir, filename)];
+      if (base.endsWith(".md")) {
+        candidates.push(path.join(dir, `${base.slice(0, -3)}.json`));
+      } else if (!base.endsWith(".json")) {
+        candidates.push(path.join(dir, `${base}.md.json`));
+      }
+      return candidates;
+    };
+
+    const candidateFiles = [
+      ...buildCandidates(getCommentsDir(projectRoot)),
+      ...buildCandidates(getLegacyCommentsDir(projectRoot)),
+    ];
 
     let targetFilePath: string | undefined;
     for (const file of candidateFiles) {
@@ -138,7 +152,7 @@ export function loadComments(projectRoot: string, doc: string): CommentThread[] 
 
 /**
  * Persists comment threads for a given document to disk and updates in-memory cache.
- * Writes snapshot to `<projectRoot>/.zed/super-dev/comments/<doc>.json` cleanly without throwing on disk errors.
+ * Writes snapshot to `<projectRoot>/.super-dev/comments/<doc>.json` cleanly without throwing on disk errors.
  */
 export function saveComments(
   projectRoot: string,
@@ -155,12 +169,12 @@ export function saveComments(
     }
     activeCommentThreads.set(doc, threadMap);
 
-    // 2. Ensure directory exists and is gitignored
+    // 2. Ensure directory exists and .super-dev/.gitignore is maintained
     const commentsDir = getCommentsDir(projectRoot);
     if (!fs.existsSync(commentsDir)) {
       fs.mkdirSync(commentsDir, { recursive: true });
     }
-    ensureGitignored(projectRoot, ".zed/");
+    ensureSuperDevGitignore(projectRoot);
 
     // 3. Write snapshot with trailing newline
     const filePath = getCommentFilePath(projectRoot, doc);

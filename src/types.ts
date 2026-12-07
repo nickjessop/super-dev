@@ -61,7 +61,7 @@ export interface SpecState {
 }
 
 // ---------------------------------------------------------------------------
-// Upstream config (.upstream/config.json)
+// Upstream config (.super-dev/config.json `upstream` section, legacy .upstream/config.json)
 // ---------------------------------------------------------------------------
 
 /**
@@ -76,7 +76,7 @@ export interface UpstreamPolicies {
 
 /**
  * Per-path merge rule. `paths` is the canonical way to express per-path
- * policy in .upstream/config.json.
+ * policy in `.super-dev/config.json` (under `upstream`).
  */
 export interface UpstreamPathRule {
   path: string;
@@ -246,7 +246,7 @@ export interface ArchitectureDiscussionRecord {
 }
 
 // ---------------------------------------------------------------------------
-// Upstream merge state (.upstream/merge-state.json)
+// Upstream merge state (.super-dev/merge-state.json)
 // ---------------------------------------------------------------------------
 
 export interface MergeState {
@@ -283,7 +283,7 @@ export interface MergeState {
 }
 
 // ---------------------------------------------------------------------------
-// Deprecation watch (.super-dev-flags.json)
+// Deprecation watch (.super-dev/flags.json)
 // ---------------------------------------------------------------------------
 
 export interface DeprecationFlag {

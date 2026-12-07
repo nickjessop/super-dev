@@ -248,7 +248,7 @@ Configure via env vars in your Zed settings: `SUPER_DEV_VOICE` (voice name), `SU
 
 For projects that fork or customize an upstream template repository. Run `/upstream-merge` to start a guided merge workflow.
 
-**Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config. A committed `.upstream/config.json` is the shared config: when it exists the tool reads and writes only that file, keeps keys it does not use (such as `_comment`), and never adds a shadowing `upstream` key to `.zed/super-dev/config.json`. An `upstream` key left in `.zed/super-dev/config.json` by an older version is ignored, with a warning, while `.upstream/config.json` exists. Without it, the config goes to `.zed/super-dev/config.json` (local, gitignored). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
+**Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config under the `upstream` key in `.super-dev/config.json`. `.super-dev/config.json` is the unified, committable project config: Super Dev preserves unknown keys (such as `_comment` or `architecture`) and maintains `.super-dev/.gitignore` automatically so ephemeral files (`merge-state.json`, `comments/`, `flags.json`, `config.local.json`) stay untracked without putting `.super-dev/` in the repository's root `.gitignore`. For backwards compatibility, legacy `.upstream/config.json` and `.zed/super-dev/config.json` files are still read as fallbacks (resolution order: `.super-dev/config.json` → `.upstream/config.json` → `.zed/super-dev/config.json`). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
 
 - **paths**: per-path merge policy, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]`. `ours` keeps your version, `theirs` takes upstream, `manual-review` always stops and asks. The `why` text is shown for manual-review files.
 - **policies** (legacy): the older map form, `{ "always_ours": [...], "always_theirs": [...], "manual_review": [...] }`. It is still read and merged with `paths` so existing configs keep working, but new configs should use `paths`.
@@ -262,18 +262,20 @@ For projects that fork or customize an upstream template repository. Run `/upstr
 
 ```json
 {
-  "_comment": ["Kept as-is by the tool."],
-  "base": "d58f6b277c333c41f8066b89fb3dc187fdf73b0a",
-  "paths": [
-    { "path": "supabase/migrations/**", "policy": "ours", "why": "Our database history." }
-  ],
-  "verify": [
-    "pnpm typecheck",
-    { "command": "pnpm supabase db diff", "expect_empty": true },
-    "pnpm screenshots:compare"
-  ],
-  "baseline": ["pnpm screenshots:baseline"],
-  "artifacts": "test-results/**/*-diff.png"
+  "upstream": {
+    "_comment": ["Kept as-is by the tool."],
+    "base": "d58f6b277c333c41f8066b89fb3dc187fdf73b0a",
+    "paths": [
+      { "path": "supabase/migrations/**", "policy": "ours", "why": "Our database history." }
+    ],
+    "verify": [
+      "pnpm typecheck",
+      { "command": "pnpm supabase db diff", "expect_empty": true },
+      "pnpm screenshots:compare"
+    ],
+    "baseline": ["pnpm screenshots:baseline"],
+    "artifacts": "test-results/**/*-diff.png"
+  }
 }
 ```
 
@@ -303,9 +305,19 @@ Interactive multi-diagram canvas for exploring, inspecting, and presenting syste
 - **Discussion archiving & Architecture Decision Records (ADRs)**: Conclude discussions by clicking **End Discussion** in the viewer or calling `arch_view({ action: "end", text: "..." })`. The full transcript is archived to `docs/architecture/discussions/YYYY-MM-DD-<slug>.md` with structured YAML frontmatter, executive summary, key trade-offs, and threaded conversation transcript. Super Dev automatically appends or updates an entry linking to the discussion under `## Architecture Decision History` in the active document.
 - **Discussion history & search (`action: "history"`)**: Query past architectural decisions and discussion transcripts with `arch_view({ action: "history", doc: "overview.md", query: "keyword" })`. Filters by document and searches across titles, summaries, discussed nodes, and discussion content.
 
-#### Configuration Schema (`.zed/super-dev/config.json`)
+### Project Directory & Configuration (`.super-dev/`)
 
-Super Dev uses a unified configuration file at `.zed/super-dev/config.json` (with automatic fallback to `.super-dev/config.json` for backward compatibility):
+Super Dev stores all per-project config and runtime state in a single editor-agnostic `.super-dev/` directory:
+
+- `.super-dev/config.json` — unified, committable project config (`architecture`, `upstream`, etc.)
+- `.super-dev/.gitignore` — automatically created and maintained by Super Dev to ignore ephemeral/local files (`merge-state.json`, `comments/`, `flags.json`, `config.local.json`) so `.super-dev/config.json` can be committed without adding `.super-dev/` to your root `.gitignore`
+- `.super-dev/merge-state.json` — transient active upstream merge state (gitignored)
+- `.super-dev/comments/` — live `arch_view` canvas comment cache (gitignored)
+- `.super-dev/flags.json` — local deprecation watch flags (gitignored)
+
+For backwards compatibility with existing repos, Super Dev falls back to legacy `.upstream/config.json` (for `upstream` config) and `.zed/super-dev/config.json` when `.super-dev/config.json` does not define the setting, as well as legacy `.upstream/merge-state.json`, `.zed/super-dev/comments/`, and `.super-dev-flags.json`.
+
+#### Configuration Schema (`.super-dev/config.json`)
 
 ```json
 {

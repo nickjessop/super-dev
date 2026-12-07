@@ -26,24 +26,26 @@ import {
   err,
 } from "../types.js";
 import {
+  getSuperDevDir,
   getZedSuperDevDir,
-  getLegacySuperDevDir,
-  getSuperDevConfigPath,
+  getPrimarySuperDevConfigPath,
+  getLegacyZedConfigPath,
   loadSuperDevConfig,
+  loadSuperDevConfigFromPath,
   updateSuperDevConfig,
-  ensureGitignored,
+  ensureSuperDevGitignore,
   SUPER_DEV_DIR,
   SUPER_DEV_CONFIG_FILE,
+  MERGE_STATE_FILE,
 } from "./settings.js";
 
-// --- Super Dev directory and file paths ---
-const SUPER_DEV_MERGE_STATE_FILE = "upstream-merge-state.json";
+// --- Legacy Super Dev merge state filename ---
+const LEGACY_SUPER_DEV_MERGE_STATE_FILE = "upstream-merge-state.json";
 
-// --- Upstream directory and file paths (committed, shared config) ---
+// --- Legacy upstream directory and file paths ---
 const UPSTREAM_DIR = ".upstream";
 const UPSTREAM_CONFIG_FILE = "config.json";
 const UPSTREAM_MERGE_STATE_FILE = "merge-state.json";
-const GITIGNORE_FILE = ".gitignore";
 
 // --- Legacy root paths (for backward compatibility) ---
 const LEGACY_CONFIG_FILE = ".upstream.json";
@@ -58,15 +60,7 @@ const DEFAULT_VERIFY_TIMEOUT_MS = 600_000;
 const REWRITTEN_HISTORY_HINT_THRESHOLD = 500;
 
 function getSuperDevMergeStatePath(projectRoot: string): string {
-  const zedPath = join(getZedSuperDevDir(projectRoot), SUPER_DEV_MERGE_STATE_FILE);
-  if (existsSync(zedPath)) {
-    return zedPath;
-  }
-  const legacyPath = join(getLegacySuperDevDir(projectRoot), SUPER_DEV_MERGE_STATE_FILE);
-  if (existsSync(legacyPath)) {
-    return legacyPath;
-  }
-  return zedPath;
+  return join(getSuperDevDir(projectRoot), MERGE_STATE_FILE);
 }
 
 function getUpstreamDir(projectRoot: string): string {
@@ -79,13 +73,6 @@ function getLegacyConfigPath(projectRoot: string): string {
 
 function getLegacyMergeStatePath(projectRoot: string): string {
   return join(getUpstreamDir(projectRoot), UPSTREAM_MERGE_STATE_FILE);
-}
-
-function createUpstreamGitignore(projectRoot: string): void {
-  const gitignorePath = join(getUpstreamDir(projectRoot), GITIGNORE_FILE);
-  if (!existsSync(gitignorePath)) {
-    writeFileSync(gitignorePath, `${UPSTREAM_MERGE_STATE_FILE}\n`);
-  }
 }
 
 function migrateFromLegacy(projectRoot: string): void {
@@ -111,15 +98,9 @@ function migrateFromLegacy(projectRoot: string): void {
   const legacyState = join(projectRoot, LEGACY_MERGE_STATE_FILE);
   if (existsSync(legacyState)) {
     try {
-      const state = JSON.parse(readFileSync(legacyState, "utf-8"));
-      const targetPath = existsSync(getUpstreamDir(projectRoot))
-        ? getLegacyMergeStatePath(projectRoot)
-        : getSuperDevMergeStatePath(projectRoot);
-      const targetDir = dirname(targetPath);
-      if (!existsSync(targetDir)) {
-        mkdirSync(targetDir, { recursive: true });
-      }
-      writeFileSync(targetPath, JSON.stringify(state, null, 2) + "\n");
+      const state = JSON.parse(readFileSync(legacyState, "utf-8")) as MergeState;
+      const targetPath = getSuperDevMergeStatePath(projectRoot);
+      saveMergeState(projectRoot, state);
       unlinkSync(legacyState);
       console.error(`[upstream] Migrated ${LEGACY_MERGE_STATE_FILE} to ${targetPath}`);
     } catch (err) {
@@ -265,56 +246,64 @@ function readJsonObject(path: string): Record<string, unknown> {
 }
 
 function loadConfigEntry(projectRoot: string): ConfigEntry | null {
-  const superDevConfig = loadSuperDevConfig(projectRoot);
-
-  // 1. .upstream/config.json (committed, shared, possibly hand-written). When it
-  //    exists it is the source of truth, matching saveConfig's write target.
+  const primaryConfigPath = getPrimarySuperDevConfigPath(projectRoot);
   const upstreamConfigPath = getLegacyConfigPath(projectRoot);
+  const zedConfigPath = getLegacyZedConfigPath(projectRoot);
+
+  // 1. .super-dev/config.json (primary, committable unified config), `upstream` key
+  const primaryConfig = loadSuperDevConfigFromPath(primaryConfigPath);
+  if (primaryConfig && isRecord(primaryConfig.upstream)) {
+    const entry = {
+      config: normalizeConfig(primaryConfig.upstream),
+      source: relative(projectRoot, primaryConfigPath),
+    };
+    if (existsSync(upstreamConfigPath)) {
+      console.warn(
+        `[upstream] Ignoring legacy ${relative(projectRoot, upstreamConfigPath)}: ${entry.source} takes priority. Remove ${relative(projectRoot, upstreamConfigPath)} to silence this warning.`,
+      );
+    }
+    return entry;
+  }
+
+  // 2. .upstream/config.json (legacy fallback)
   if (existsSync(upstreamConfigPath)) {
     try {
       const entry = {
         config: normalizeConfig(readJsonObject(upstreamConfigPath)),
         source: relative(projectRoot, upstreamConfigPath),
       };
-      if (isRecord(superDevConfig.upstream)) {
-        console.warn(
-          `[upstream] Ignoring the "upstream" key in ${relative(projectRoot, getSuperDevConfigPath(projectRoot))}: ${entry.source} takes priority. Remove the key to silence this warning.`,
-        );
-      }
+      console.warn(
+        `[upstream] Using legacy ${entry.source}. Consider moving its contents under the "upstream" key in ${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE}.`,
+      );
       return entry;
     } catch (err) {
       console.warn(`[upstream] Failed to parse config at ${upstreamConfigPath}:`, err);
     }
   }
 
-  // 2. .zed/super-dev/config.json (or legacy .super-dev/config.json), `upstream` key
-  if (isRecord(superDevConfig.upstream)) {
-    return {
-      config: normalizeConfig(superDevConfig.upstream),
-      source: relative(projectRoot, getSuperDevConfigPath(projectRoot)),
+  // 3. .zed/super-dev/config.json (legacy fallback), `upstream` key
+  const zedConfig = loadSuperDevConfigFromPath(zedConfigPath);
+  if (zedConfig && isRecord(zedConfig.upstream)) {
+    const entry = {
+      config: normalizeConfig(zedConfig.upstream),
+      source: relative(projectRoot, zedConfigPath),
     };
+    console.warn(
+      `[upstream] Using legacy ${entry.source}. Consider migrating it to ${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE}.`,
+    );
+    return entry;
   }
 
-  // 3. Root legacy .upstream.json (migrated on first read)
+  // 4. Root legacy .upstream.json (migrated on first read)
   const oldLegacyConfig = join(projectRoot, LEGACY_CONFIG_FILE);
   if (existsSync(oldLegacyConfig)) {
     migrateFromLegacy(projectRoot);
-    const afterMigration = loadSuperDevConfig(projectRoot);
-    if (isRecord(afterMigration.upstream)) {
+    const afterMigration = loadSuperDevConfigFromPath(primaryConfigPath);
+    if (afterMigration && isRecord(afterMigration.upstream)) {
       return {
         config: normalizeConfig(afterMigration.upstream),
-        source: relative(projectRoot, getSuperDevConfigPath(projectRoot)),
+        source: relative(projectRoot, primaryConfigPath),
       };
-    }
-    if (existsSync(upstreamConfigPath)) {
-      try {
-        return {
-          config: normalizeConfig(readJsonObject(upstreamConfigPath)),
-          source: relative(projectRoot, upstreamConfigPath),
-        };
-      } catch {
-        // Ignore
-      }
     }
   }
 
@@ -331,7 +320,7 @@ function requireConfig(projectRoot: string): ConfigEntry | { error: ToolResult }
   if (!entry) {
     return {
       error: err(
-        "No upstream config found. Call upstream_status with remote_url to configure your upstream remote, or commit an .upstream/config.json.",
+        `No upstream config found. Call upstream_status with remote_url to configure your upstream remote, or commit a ${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE} with an "upstream" section.`,
       ),
     };
   }
@@ -351,88 +340,72 @@ function withoutUndefined<T extends Record<string, unknown>>(obj: T): Partial<T>
  *
  * The argument is a patch: its keys are shallow-merged into what is already
  * on disk, so keys the caller does not pass (`_comment`, `paths`, `verify`,
- * ...) survive. When `.upstream/` exists it is the shared,
- * committed source of truth and is the only file written; no `upstream` key
- * is added to `.zed/super-dev/config.json`.
+ * ...) survive. Writes to `.super-dev/config.json` (maintaining
+ * `.super-dev/.gitignore`) unless a legacy `.upstream/config.json` exists
+ * without an `upstream` section in `.super-dev/config.json`, in which case
+ * `.upstream/config.json` is updated in place to avoid shadowing it.
  */
 function saveConfig(projectRoot: string, patch: Partial<UpstreamConfig>): string {
   const changes = withoutUndefined(patch);
+  const primaryConfigPath = getPrimarySuperDevConfigPath(projectRoot);
   const upstreamConfigPath = getLegacyConfigPath(projectRoot);
 
-  if (existsSync(upstreamConfigPath) || existsSync(getUpstreamDir(projectRoot))) {
-    // Throws on unparseable JSON rather than clobbering a hand-written file.
-    const current = existsSync(upstreamConfigPath) ? readJsonObject(upstreamConfigPath) : {};
-    writeFileSync(
-      upstreamConfigPath,
-      JSON.stringify({ ...current, ...changes }, null, 2) + "\n",
-    );
-    return relative(projectRoot, upstreamConfigPath);
+  // Throws on unparseable JSON rather than clobbering a hand-written file.
+  const primaryRaw = existsSync(primaryConfigPath) ? readJsonObject(primaryConfigPath) : null;
+  if (!existsSync(upstreamConfigPath) || (primaryRaw && isRecord(primaryRaw.upstream))) {
+    const baseDoc: Record<string, unknown> = primaryRaw ?? (loadSuperDevConfig(projectRoot) as Record<string, unknown>);
+    const currentUpstream = isRecord(baseDoc.upstream) ? baseDoc.upstream : {};
+    const nextDoc = {
+      ...baseDoc,
+      upstream: { ...currentUpstream, ...changes },
+    };
+    const dir = dirname(primaryConfigPath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    ensureSuperDevGitignore(projectRoot);
+    writeFileSync(primaryConfigPath, JSON.stringify(nextDoc, null, 2) + "\n", "utf-8");
+    return relative(projectRoot, primaryConfigPath);
   }
 
-  const current = loadSuperDevConfig(projectRoot).upstream ?? {};
-  updateSuperDevConfig(projectRoot, {
-    upstream: { ...current, ...changes } as UpstreamConfig,
-  });
-  ensureGitignored(projectRoot);
-  return relative(projectRoot, getSuperDevConfigPath(projectRoot));
+  const current = readJsonObject(upstreamConfigPath);
+  writeFileSync(
+    upstreamConfigPath,
+    JSON.stringify({ ...current, ...changes }, null, 2) + "\n",
+  );
+  return relative(projectRoot, upstreamConfigPath);
 }
 
 // ---------------------------------------------------------------------------
 // Merge state
 // ---------------------------------------------------------------------------
 
-function getTargetMergeStatePath(projectRoot: string): string {
-  // If .super-dev/upstream-merge-state.json already exists, continue using it
-  const superDevPath = getSuperDevMergeStatePath(projectRoot);
-  if (existsSync(superDevPath)) {
-    return superDevPath;
-  }
-
-  // Fall back to .upstream/merge-state.json if legacy .upstream/ directory exists
-  const legacyDir = getUpstreamDir(projectRoot);
-  if (existsSync(legacyDir)) {
-    return getLegacyMergeStatePath(projectRoot);
-  }
-
-  // Default to .super-dev/upstream-merge-state.json
-  return superDevPath;
-}
-
 function loadMergeState(projectRoot: string): MergeState | null {
-  // 1. Check .super-dev/upstream-merge-state.json first
-  const superDevPath = getSuperDevMergeStatePath(projectRoot);
-  if (existsSync(superDevPath)) {
-    try {
-      return JSON.parse(readFileSync(superDevPath, "utf-8")) as MergeState;
-    } catch (err) {
-      console.warn(`[upstream] Failed to parse merge state at ${superDevPath}:`, err);
+  const candidates = [
+    getSuperDevMergeStatePath(projectRoot),
+    getLegacyMergeStatePath(projectRoot),
+    join(getZedSuperDevDir(projectRoot), LEGACY_SUPER_DEV_MERGE_STATE_FILE),
+    join(getSuperDevDir(projectRoot), LEGACY_SUPER_DEV_MERGE_STATE_FILE),
+  ];
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      try {
+        return JSON.parse(readFileSync(candidate, "utf-8")) as MergeState;
+      } catch (err) {
+        console.warn(`[upstream] Failed to parse merge state at ${candidate}:`, err);
+      }
     }
   }
 
-  // 2. Fall back to .upstream/merge-state.json
-  const legacyPath = getLegacyMergeStatePath(projectRoot);
-  if (existsSync(legacyPath)) {
-    try {
-      return JSON.parse(readFileSync(legacyPath, "utf-8")) as MergeState;
-    } catch (err) {
-      console.warn(`[upstream] Failed to parse merge state at ${legacyPath}:`, err);
-    }
-  }
-
-  // 3. Check for root legacy .upstream-merge-state.json and migrate
+  // Root legacy .upstream-merge-state.json (migrated on first read)
   const oldLegacyState = join(projectRoot, LEGACY_MERGE_STATE_FILE);
   if (existsSync(oldLegacyState)) {
     migrateFromLegacy(projectRoot);
-    if (existsSync(superDevPath)) {
+    const primaryPath = getSuperDevMergeStatePath(projectRoot);
+    if (existsSync(primaryPath)) {
       try {
-        return JSON.parse(readFileSync(superDevPath, "utf-8")) as MergeState;
-      } catch {
-        // Ignore
-      }
-    }
-    if (existsSync(legacyPath)) {
-      try {
-        return JSON.parse(readFileSync(legacyPath, "utf-8")) as MergeState;
+        return JSON.parse(readFileSync(primaryPath, "utf-8")) as MergeState;
       } catch {
         // Ignore
       }
@@ -443,26 +416,22 @@ function loadMergeState(projectRoot: string): MergeState | null {
 }
 
 function saveMergeState(projectRoot: string, state: MergeState): void {
-  const targetPath = getTargetMergeStatePath(projectRoot);
+  const targetPath = getSuperDevMergeStatePath(projectRoot);
   const targetDir = dirname(targetPath);
   if (!existsSync(targetDir)) {
     mkdirSync(targetDir, { recursive: true });
   }
 
-  if (targetPath === getSuperDevMergeStatePath(projectRoot)) {
-    ensureGitignored(projectRoot);
-  } else if (existsSync(getUpstreamDir(projectRoot))) {
-    createUpstreamGitignore(projectRoot);
-  }
-
+  ensureSuperDevGitignore(projectRoot);
   writeFileSync(targetPath, JSON.stringify(state, null, 2) + "\n");
 }
 
 function removeMergeState(projectRoot: string): void {
   const paths = [
-    join(getZedSuperDevDir(projectRoot), SUPER_DEV_MERGE_STATE_FILE),
-    join(getLegacySuperDevDir(projectRoot), SUPER_DEV_MERGE_STATE_FILE),
+    getSuperDevMergeStatePath(projectRoot),
     getLegacyMergeStatePath(projectRoot),
+    join(getZedSuperDevDir(projectRoot), LEGACY_SUPER_DEV_MERGE_STATE_FILE),
+    join(getSuperDevDir(projectRoot), LEGACY_SUPER_DEV_MERGE_STATE_FILE),
     join(projectRoot, LEGACY_MERGE_STATE_FILE),
   ];
 
@@ -883,9 +852,10 @@ const upstreamStatusSchema = {
     .optional()
     .describe(
       "Git URL of the upstream repository. Adds the git remote if missing and records remote/branch. " +
-        "If .upstream/config.json exists it is updated in place (other keys such as _comment, paths and verify are kept); " +
-        "otherwise the config goes to .zed/super-dev/config.json. Existing policies/categories are only replaced when passed. " +
-        "Per-path policy belongs in the config's `paths` array; edit .upstream/config.json to add rules.",
+        "Writes to the `upstream` section of .super-dev/config.json (shared, committable; other keys such as architecture, _comment, paths and verify are kept). " +
+        "If a legacy .upstream/config.json exists without an `upstream` section in .super-dev/config.json, it is updated in place. " +
+        "Existing policies/categories are only replaced when passed. " +
+        "Per-path policy belongs in the config's `paths` array; edit .super-dev/config.json to add rules.",
     ),
   remote: z.string().optional().describe("Git remote name (default: upstream)"),
   branch: z
@@ -1083,19 +1053,32 @@ async function initUpstream(
         };
 
     const written = saveConfig(projectRoot, patch);
-    const committed = written.startsWith(UPSTREAM_DIR + sep) || written.startsWith(UPSTREAM_DIR + "/");
-    const shadowed = committed && isRecord(loadSuperDevConfig(projectRoot).upstream);
+    const writtenToPrimary =
+      written === join(SUPER_DEV_DIR, SUPER_DEV_CONFIG_FILE) ||
+      written === `${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE}`;
+    const legacyUpstreamPath = getLegacyConfigPath(projectRoot);
+    const legacyZedPath = getLegacyZedConfigPath(projectRoot);
+    const hasLegacyUpstream = existsSync(legacyUpstreamPath);
+    const legacyZedConfig = loadSuperDevConfigFromPath(legacyZedPath);
+    const hasLegacyZedUpstream = Boolean(legacyZedConfig && isRecord(legacyZedConfig.upstream));
 
     let output =
       `Upstream configured successfully!\n\n` +
       `Remote: ${remote} → ${remoteExists ? existingUrl : opts.remote_url}${remoteExists ? " (already existed)" : ""}\n` +
       `Branch: ${branch}\n` +
-      `Config written to: ${written}${committed ? " (shared, commit it)" : " (local, gitignored)"}\n`;
+      `Config written to: ${written}${
+        writtenToPrimary
+          ? " (shared, committable — ephemeral files are ignored by .super-dev/.gitignore)"
+          : ` (legacy — consider migrating under the "upstream" key in ${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE})`
+      }\n`;
     if (remoteExists && existingUrl !== opts.remote_url) {
       output += `\n⚠️ Remote ${remote} already points to ${existingUrl}, not ${opts.remote_url}. It was left unchanged.\n`;
     }
-    if (shadowed) {
-      output += `\n⚠️ ${relative(projectRoot, getSuperDevConfigPath(projectRoot))} also has an "upstream" key. It is ignored because ${written} takes priority; remove it to avoid confusion.\n`;
+    if (writtenToPrimary && hasLegacyUpstream) {
+      output += `\n⚠️ Legacy ${relative(projectRoot, legacyUpstreamPath)} also exists and is ignored because ${written} takes priority; remove it to avoid confusion.\n`;
+    }
+    if (hasLegacyZedUpstream) {
+      output += `\n⚠️ Legacy ${relative(projectRoot, legacyZedPath)} also has an "upstream" key and is ignored because ${written} takes priority; remove it to avoid confusion.\n`;
     }
     output += `\nNext step: Run upstream_status (without remote_url) to fetch and check upstream status.`;
     return ok(output);
