@@ -38,7 +38,7 @@ flowchart TD
 
 ## 1. Agent Skills
 Status: new
-Summary: 10 progressive-disclosure SKILL.md workflows in `skills/` selectively symlinked to `~/.agents/skills/` (and `~/.claude/skills/` when present) by `super-dev install` / `super-dev update`, loaded on demand with minimal standing context cost.
+Summary: 10 progressive-disclosure SKILL.md workflows in `skills/` selectively symlinked to `~/.agents/skills/` (and `~/.claude/skills/` when present) by `super-dev install` / `super-dev update` (`todo` included by default), loaded on demand with minimal standing context cost. `super-dev install` / `update` also optionally manages a marker-delimited (`<!-- super-dev:start -->` / `<!-- super-dev:end -->`) passive `super-dev todo` snippet in global agent instruction files (`~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, or `--agents-md-file`), which `super-dev uninstall` cleanly strips while preserving user rules.
 
 ## 2. CLI-First Layer
 Status: new
@@ -46,7 +46,7 @@ Summary: Zero-dependency Node CLI (`src/cli.ts` + `src/cli/*`, wrapped by Node-v
 
 ## 3. Domain Modules
 Status: existing
-Summary: Pure typed workflow engines in `src/lib/` (`upstream-tools`, `spec-tools`, `thread-history`, `todo-tools`, `update-tools`) returning structured `CommandResult<T>` payloads.
+Summary: Pure typed workflow engines in `src/lib/` (`upstream-tools`, `spec-tools`, `thread-history`, `todo-tools`, `update-tools`) returning structured `CommandResult<T>` payloads. `todo-tools` supports short readable IDs (`<slug>-<4hex>`), duplicate-goal protection, active-first reads, and incremental mutations (`create`, `check`, `uncheck`, `add`, `remove`, `update`, `read`, `write`, `clear`); `update-tools` manages `install.json`, skill symlinks, and optional `AGENTS.md` snippet syncing/removal.
 
 ## 4. Lean MCP Server
 Status: existing

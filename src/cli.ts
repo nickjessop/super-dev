@@ -23,10 +23,10 @@ Commands:
   upstream    Selective upstream template merge workflow (status, categorize, diff, resolve, resolve-batch, verify, complete, abort)
   spec        Spec-driven development workflow (create, status, read, analyze, approve, task-complete)
   thread      Search and read local Zed conversation history (list, active, search, read)
-  todo        Manage persistent task lists (read, write, clear)
-  install     Link ~/.local/bin/super-dev, sync skills, and verify PATH
-  uninstall   Remove super-dev CLI and skill symlinks pointing to this repo
-  update      Sync skills, pull latest, rebuild, and verify PATH
+  todo        Manage persistent task lists (read, create, update, check, uncheck, add, remove, write, clear)
+  install     Link ~/.local/bin/super-dev, sync skills, optionally update AGENTS.md, and verify PATH
+  uninstall   Remove super-dev CLI, skill symlinks, and managed AGENTS.md snippet
+  update      Sync skills, pull latest, rebuild, refresh managed AGENTS.md snippet, and verify PATH
 
 Global options:
   --cwd <path>   Project root directory (defaults to current working directory)
@@ -37,7 +37,7 @@ Examples:
   super-dev upstream status --verbose
   super-dev spec status
   super-dev thread search "rate limit" --count 50
-  super-dev todo write --goal "Ship CLI" --done "Design" --task "Implement"
+  super-dev todo create --goal "Ship CLI" --done "Design" --task "Implement"
   super-dev install
   super-dev update
 `;

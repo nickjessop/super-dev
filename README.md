@@ -54,19 +54,31 @@ cd super-dev
 
 What this does:
 - Builds TypeScript to `dist/` and sets executable bits (`npm install`).
-- Opens an **interactive skill checklist** in your terminal so you choose only the skills you want (Space to toggle, `a` for all/none, Enter to confirm). Your selection is saved in `~/.super-dev/install.json` so future `super-dev update` runs respect your choices and never re-install skills you unchecked.
+- Opens an **interactive skill checklist** in your terminal so you choose only the skills you want (`todo` is included by default; Space to toggle, `a` for all/none, Enter to confirm). Your selection is saved in `~/.super-dev/install.json` so future `super-dev update` runs respect your choices and never re-install skills you unchecked.
+- Prompts (in interactive TTY sessions) whether to install a compact passive `super-dev todo` instructions snippet into detected global instruction files (`~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`).
 - Symlinks your selected skills into `~/.agents/skills/` (Zed, Codex, Cursor, Kiro, Cline) **and** `~/.claude/skills/` if Claude Code (`~/.claude/`) is installed.
 - Creates a Node-version-safe symlink at `~/.local/bin/super-dev -> <repo>/cli.sh` and checks your `PATH`.
 
 **Non-interactive / selective install flags** (for CI, scripts, or reconfiguring anytime):
 
 ```bash
-super-dev install                                  # Interactive skill picker (TTY)
+super-dev install                                  # Interactive skill picker + AGENTS.md prompt (TTY)
 super-dev install --all                            # Install all 10 skills without prompting
 super-dev install --skills spec-plan,code-review   # Install an exact subset
 super-dev install --no-skills                      # CLI binary only, zero skills
 super-dev install --list-skills                    # Show available skills & installed status
+super-dev install --agents-md                      # Enable managed AGENTS.md / CLAUDE.md snippet
+super-dev install --no-agents-md                   # Disable & remove managed AGENTS.md snippet
+super-dev install --agents-md-file <path>          # Target explicit file path (repeatable)
 ```
+
+#### Optional Managed `AGENTS.md` / `CLAUDE.md` Snippet
+
+Skills load on demand, which means an agent may not think to check existing cross-session todos on turn 1 unless prompted. Enabling the optional managed snippet injects a compact passive `super-dev todo` reminder into your global agent instruction files alongside the `todo` skill:
+
+- **Non-destructive markers**: Wrapped strictly between `<!-- super-dev:start -->` and `<!-- super-dev:end -->` so all of your own rules stay untouched.
+- **Auto-detected targets**: `~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` (or pass one or more explicit paths with `--agents-md-file <path>`).
+- **Lifecycle**: Opt in/out via the interactive `super-dev install` prompt or `--agents-md` / `--no-agents-md`. When enabled in `~/.super-dev/install.json`, `super-dev update` keeps the block synced automatically; `super-dev uninstall` cleanly strips only the marker-delimited block.
 
 You can also pass flags directly to the one-line installer:
 
@@ -106,7 +118,7 @@ super-dev install
 super-dev uninstall
 ```
 
-Safely removes `~/.local/bin/super-dev` and skill symlinks pointing into this repository without touching any user-authored or third-party skills.
+Safely removes `~/.local/bin/super-dev`, skill symlinks pointing into this repository (without touching user-authored or third-party skills), and any managed `<!-- super-dev:start -->` ... `<!-- super-dev:end -->` block from global instruction files while preserving all user rules.
 
 ---
 
@@ -272,35 +284,46 @@ super-dev thread read 7875b92f-b4e1-4d9c-a196-a392573bbeab --offset 0 --max-mess
 
 ### `super-dev todo`
 
-Create, inspect, update, and clear persistent todo lists for ad-hoc multi-step work.
+Create, inspect, incrementally update, and clear persistent todo lists for ad-hoc multi-step work. Lists use short readable IDs (`<slug>-<4hex>`, e.g., `refactor-auth-a3f2`), and subcommands accept unambiguous ID prefixes.
 
 | Subcommand | Description |
 |---|---|
-| `read [id]` | List all todo lists or inspect one list by ID |
-| `write` | Create or replace a list via `--goal <text>` + repeatable `--task` / `--done` (preserves interleaved order), or `--stdin` JSON (`--id <id>` to update) |
-| `clear` | Delete completed lists (default), a specific list (`--id <id>`), or everything (`--all`) |
+| `create` | Create a new list (`--goal <text> [--task <text>]... [--done <text>]... [--force]`). Rejects duplicate active goals unless `--force`; shows a soft warning if active `.specs/` tasks exist in `--cwd`. |
+| `check <id> <target>...` | Mark one or more tasks done by 1-based index (e.g., `1 2`) or unique case-insensitive substring |
+| `uncheck <id> <target>...` | Mark one or more tasks incomplete by 1-based index or unique case-insensitive substring |
+| `add <id> <task>...` | Append one or more tasks to an existing list (`--done` marks appended tasks completed) |
+| `remove <id> <target>...` | Remove one or more tasks by 1-based index or unique case-insensitive substring |
+| `update <id>` | Update goal (`--goal <text>`) and/or replace tasks (`--task` / `--done`) on an existing list (requires `<id>`, never creates a duplicate) |
+| `read [id]` | Without `[id]`, lists active (incomplete) lists sorted with current project first (`--all` includes completed, `--here` / `--project <name>` filters). With `[id]`, shows a numbered checklist + `Next:` command hint (`nextActions` in `--json`). |
+| `write` | Create or full-replace via `--goal <text> [--id <id>] [--task <text>]... [--done <text>]... [--force]` or `--stdin [--id <id>] [--force]`. When `--id` is omitted and an open list matches the normalized goal, updates it in place unless `--force`. |
+| `clear` | Delete completed lists (default), a specific list (`--id <id>` or prefix), or everything (`--all`) |
 
 ```bash
-super-dev todo write --goal "Ship CLI" --done "Design flags" --task "Add tests" --task "Update README"
+super-dev todo create --goal "Ship CLI" --done "Design flags" --task "Add tests" --task "Update README"
 super-dev todo read
-super-dev todo clear --all
+super-dev todo check ship-cli 2
+super-dev todo add ship-cli "Cut release"
+super-dev todo clear
 ```
 
 ---
 
 ### `super-dev install` / `uninstall` / `update`
 
-Manage CLI symlinks, selective multi-agent skill syncing (`~/.agents/skills/` and `~/.claude/skills/` when `~/.claude` exists), and self-updates.
+Manage CLI symlinks, selective multi-agent skill syncing (`~/.agents/skills/` and `~/.claude/skills/` when `~/.claude` exists; `todo` installed by default), optional managed `AGENTS.md` / `CLAUDE.md` passive todo instructions, and self-updates.
 
 ```bash
-super-dev install                                  # Interactive skill picker, link CLI, verify PATH
+super-dev install                                  # Interactive skill picker + AGENTS.md prompt, link CLI, verify PATH
 super-dev install --all                            # Install all skills non-interactively
 super-dev install --skills spec-plan,code-review   # Install specific skills (prunes deselected ones)
 super-dev install --no-skills                      # CLI binary only, no skills
 super-dev install --list-skills                    # List available skills and status
-super-dev update                                   # Pull latest, rebuild, re-sync selected skills
-super-dev update --skip-pull                       # Re-sync selected skills and verify PATH only
-super-dev uninstall                                # Remove CLI and skill symlinks pointing to this repo
+super-dev install --agents-md                      # Enable managed AGENTS.md / CLAUDE.md snippet
+super-dev install --no-agents-md                   # Disable & remove managed AGENTS.md snippet
+super-dev install --agents-md-file <path>          # Explicit instruction file path (repeatable)
+super-dev update                                   # Pull latest, rebuild, re-sync selected skills & AGENTS.md snippet
+super-dev update --skip-pull                       # Re-sync selected skills, AGENTS.md snippet, and verify PATH only
+super-dev uninstall                                # Remove CLI, repo skill symlinks, and managed AGENTS.md block
 ```
 
 ---
@@ -315,7 +338,7 @@ All 10 skills live under `skills/` and are selectively symlinked into `~/.agents
 | `spec-plan` | `super-dev spec` | Pressure-test ideas, write EARS requirements, run requirements analysis, research design, and plan wave-based tasks |
 | `spec-execute` | `super-dev spec` | Orchestrate approved spec tasks across parallel sub-agents in wave dependency order with auto-commits |
 | `thread-history` | `super-dev thread` | Search and read past Zed agent conversations and active sidebar threads (Zed, macOS only) |
-| `todo` | `super-dev todo` | Create, update, read, and clear persistent todo lists for ad-hoc multi-step tasks outside of specs |
+| `todo` | `super-dev todo` | Create, check off, update, read, and clear persistent todo lists for ad-hoc multi-step tasks outside of specs (installed by default) |
 | `agent-collab` | Native sub-agents (+ optional `super-dev thread`) | Autonomous multi-turn collaboration/debate between two specialized sub-agents, synthesized into an ADR |
 | `code-review` | Pure instructions | Adversarial dual-track review: parallel architecture audit + diff-scoped security/logic hunt with consensus synthesis |
 | `bug-hunt` | Pure instructions | Deep 8-stage adversarial vulnerability sweep with parallel hunters and independent disprovers |
@@ -429,7 +452,7 @@ From any project, run:
 super-dev update
 ```
 
-This syncs your selected skills to `~/.agents/skills/` (and `~/.claude/skills/` if installed), pulls latest from git, rebuilds `dist/`, and verifies the `~/.local/bin/super-dev` symlink and `PATH`. Skills update immediately through symlinks; if you use the lean MCP server, restart it in your editor after MCP code or prompt changes.
+This syncs your selected skills to `~/.agents/skills/` (and `~/.claude/skills/` if installed), refreshes the managed `AGENTS.md` / `CLAUDE.md` todo snippet if enabled in `~/.super-dev/install.json`, pulls latest from git, rebuilds `dist/`, and verifies the `~/.local/bin/super-dev` symlink and `PATH`. Skills update immediately through symlinks; if you use the lean MCP server, restart it in your editor after MCP code or prompt changes.
 
 ---
 

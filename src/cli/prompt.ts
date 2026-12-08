@@ -76,6 +76,8 @@ export async function promptMultiSelect(
       if (finished) return;
       finished = true;
       stdin.removeListener("keypress", onKeypress);
+      stdin.removeListener("end", onClose);
+      stdin.removeListener("close", onClose);
       try {
         stdin.setRawMode(wasRaw);
       } catch {
@@ -86,10 +88,18 @@ export async function promptMultiSelect(
       resolve(result);
     }
 
+    function onClose(): void {
+      finish(null);
+    }
+
     function onKeypress(_ch: string, key: Key): void {
       if (!key) return;
 
-      if ((key.ctrl && key.name === "c") || key.name === "escape" || key.name === "q") {
+      if (
+        (key.ctrl && (key.name === "c" || key.name === "d")) ||
+        key.name === "escape" ||
+        key.name === "q"
+      ) {
         finish(null);
         return;
       }
@@ -127,6 +137,86 @@ export async function promptMultiSelect(
     }
 
     stdin.on("keypress", onKeypress);
+    stdin.once("end", onClose);
+    stdin.once("close", onClose);
     render();
+  });
+}
+
+/**
+ * Zero-dependency interactive yes/no confirmation prompt for a TTY terminal.
+ * Enter accepts `defaultYes`, `y`/`Y` returns `true`, `n`/`N` returns `false`,
+ * and Ctrl+C / Ctrl+D / Esc / EOF returns `null`. Non-TTY returns `defaultYes`.
+ */
+export async function promptConfirm(
+  question: string,
+  defaultYes = true,
+): Promise<boolean | null> {
+  const stdin = process.stdin;
+  const stdout = process.stdout;
+  if (!stdin.isTTY || !stdout.isTTY) {
+    return defaultYes;
+  }
+
+  const hint = defaultYes ? "[Y/n]" : "[y/N]";
+  stdout.write(`${question} ${hint} `);
+
+  return new Promise<boolean | null>((resolve) => {
+    const wasRaw = Boolean(stdin.isRaw);
+    emitKeypressEvents(stdin);
+    stdin.setRawMode(true);
+    stdin.resume();
+
+    let finished = false;
+    function finish(result: boolean | null, echo?: string): void {
+      if (finished) return;
+      finished = true;
+      stdin.removeListener("keypress", onKeypress);
+      stdin.removeListener("end", onClose);
+      stdin.removeListener("close", onClose);
+      try {
+        stdin.setRawMode(wasRaw);
+      } catch {
+        // ignore
+      }
+      stdin.pause();
+      stdout.write(echo !== undefined ? `${echo}\n` : "\n");
+      resolve(result);
+    }
+
+    function onClose(): void {
+      finish(null);
+    }
+
+    function onKeypress(ch: string, key: Key): void {
+      if (
+        (key?.ctrl && (key.name === "c" || key.name === "d")) ||
+        key?.name === "escape"
+      ) {
+        finish(null);
+        return;
+      }
+
+      if (key?.name === "return" || key?.name === "enter") {
+        finish(defaultYes, defaultYes ? "yes" : "no");
+        return;
+      }
+
+      if (!key?.ctrl && !key?.meta) {
+        const lower = (ch || key?.name || "").toLowerCase();
+        if (lower === "y") {
+          finish(true, "yes");
+          return;
+        }
+        if (lower === "n") {
+          finish(false, "no");
+          return;
+        }
+      }
+    }
+
+    stdin.on("keypress", onKeypress);
+    stdin.once("end", onClose);
+    stdin.once("close", onClose);
   });
 }
