@@ -1,10 +1,14 @@
-# Super Dev
-
-Give your AI coding workflow super powers.
+<p align="center">
+  <img src=".github/logo.png" alt="SuperDev" width="250">
+</p>
+<p align="center">
+  Give your AI coding workflow super powers.
+</p>
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
 Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP server** for AI coding agents (**Claude Code**, **Codex**, **Zed**, **Kiro CLI**, and other terminal-capable agents). It adds structured planning, selective upstream merges, deep code review, bug hunting, design system capture, interactive architecture review, task tracking, conversation history search, and voice feedback on top of your agent.
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 - 🔨 **Spec-driven development**: go from idea to implementation with structured requirements → design → tasks phases (`spec-plan`, `spec-execute`, `super-dev spec`)
 - 🔀 **Upstream merges**: policy-based fork synchronization with live-streaming verification gates and visual diff approval guardrails (`upstream-merge`, `super-dev upstream`)
