@@ -38,7 +38,7 @@ flowchart TD
 
 ## 1. Agent Skills
 Status: new
-Summary: 9 progressive-disclosure SKILL.md workflows in `skills/` symlinked to `~/.agents/skills/` by `super-dev update`, loaded on demand with minimal standing context cost.
+Summary: 10 progressive-disclosure SKILL.md workflows in `skills/` selectively symlinked to `~/.agents/skills/` (and `~/.claude/skills/` when present) by `super-dev install` / `super-dev update`, loaded on demand with minimal standing context cost.
 
 ## 2. CLI-First Layer
 Status: new

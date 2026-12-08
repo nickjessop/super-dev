@@ -29,6 +29,7 @@ const OPT_IN_BY_DEFAULT = new Set([
   "upstream-merge",
   "design-system",
   "thread-history",
+  "todo",
 ]);
 
 export interface AvailableSkill {

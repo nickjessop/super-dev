@@ -12,13 +12,13 @@ Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP se
 - 🐛 **Bug hunting**: multi-stage vulnerability discovery with parallel hunters and adversarial validation (`bug-hunt`, `bug-hunt-diff`)
 - 🎨 **Living design system**: auto-building, bottom-up design system that captures rules and Good vs. Bad / Anti-Pattern pairs as you build UI (`design-system`)
 - 🤝 **Multi-agent collaboration**: autonomous multi-turn debates between specialized sub-agents (`agent-collab`)
-- ✅ **Task tracking**: lightweight persistent todo lists for ad-hoc multi-step work outside of specs (`super-dev todo`)
+- ✅ **Task tracking**: lightweight persistent todo lists for ad-hoc multi-step work outside of specs (`todo`, `super-dev todo`)
 - 📊 **Architecture viewer & canvas discussion**: interactive multi-diagram canvas with pan/zoom, live reload, side-by-side node inspector, bidirectional canvas commenting, and ADR history (`arch_view`, `/arch`)
 - 🧵 **Conversation history** *(Zed on macOS)*: search and read past Zed agent sessions and active sidebar threads (`thread-history`, `super-dev thread`)
 - 🔊 **Voice mode** *(Zed on macOS)*: hands-free TTS feedback with Siri neural voices (`voice_mode`, `/toggle-voice-mode`)
 - 🔄 **Self-updating**: sync skills, pull latest, rebuild, and verify CLI symlinks in one command (`super-dev update`)
 
-> **Compatibility:** The `super-dev` CLI (`upstream`, `spec`, `todo`, `update`), 8 of the 9 Agent Skills, and the `arch_view` MCP server work with **any** coding agent or terminal workflow. Only `super-dev thread` / `thread-history` and `voice_mode` are specific to **Zed on macOS** (they read Zed's local SQLite thread store).
+> **Compatibility:** The `super-dev` CLI (`upstream`, `spec`, `todo`, `update`), 9 of the 10 Agent Skills, and the `arch_view` MCP server work with **any** coding agent or terminal workflow. Only `super-dev thread` / `thread-history` and `voice_mode` are specific to **Zed on macOS** (they read Zed's local SQLite thread store).
 
 ---
 
@@ -29,7 +29,7 @@ Super Dev splits responsibilities into three deliberate layers:
 | Layer | What lives here | Why |
 |---|---|---|
 | **1. `super-dev` CLI** (`cli.sh` / `dist/cli.js`) | `upstream`, `spec`, `thread`, `todo`, `update` | **Zero MCP schema tax** for everyday workflows, **live stdout/stderr streaming** for long-running verification gates without MCP request timeouts, and **universal portability** across Zed, Claude Code, Codex, and Kiro CLI. |
-| **2. 9 Agent Skills** (`skills/` → `~/.agents/skills/`) | `upstream-merge`, `spec-plan`, `spec-execute`, `thread-history`, `agent-collab`, `bug-hunt`, `bug-hunt-diff`, `code-review`, `design-system` | Loaded on demand by any Agent Skills–compatible client only when triggered. Pure markdown instructions orchestrating either the `super-dev` CLI or native sub-agents with no MCP round-trips. |
+| **2. 10 Agent Skills** (`skills/` → `~/.agents/skills/`) | `upstream-merge`, `spec-plan`, `spec-execute`, `thread-history`, `todo`, `agent-collab`, `bug-hunt`, `bug-hunt-diff`, `code-review`, `design-system` | Loaded on demand by any Agent Skills–compatible client only when triggered. Pure markdown instructions orchestrating either the `super-dev` CLI or native sub-agents with no MCP round-trips. |
 | **3. Lean MCP Server** (`run.sh` / `dist/index.js`) | Strictly 2 interactive tools (`arch_view`, `voice_mode`) and 2 prompts (`arch`, `toggle-voice-mode`) | Reserved exclusively for stateful, long-lived interactive sessions (ephemeral local HTTP/SSE canvas server with long-poll comments, and detached macOS TTS watcher) that genuinely benefit from MCP lifecycle and slash prompts. |
 
 ---
@@ -62,7 +62,7 @@ What this does:
 
 ```bash
 super-dev install                                  # Interactive skill picker (TTY)
-super-dev install --all                            # Install all 9 skills without prompting
+super-dev install --all                            # Install all 10 skills without prompting
 super-dev install --skills spec-plan,code-review   # Install an exact subset
 super-dev install --no-skills                      # CLI binary only, zero skills
 super-dev install --list-skills                    # Show available skills & installed status
@@ -112,7 +112,7 @@ Safely removes `~/.local/bin/super-dev` and skill symlinks pointing into this re
 
 ### 2. Lean MCP Server Setup (Optional — for `arch_view` & `voice_mode`)
 
-You only need the MCP server if you want the interactive **Architecture Viewer** (`arch_view` / `/arch`) or **Voice Mode** (`voice_mode` / `/toggle-voice-mode`, Zed on macOS). All CLI commands and all 9 skills work without running the MCP server.
+You only need the MCP server if you want the interactive **Architecture Viewer** (`arch_view` / `/arch`) or **Voice Mode** (`voice_mode` / `/toggle-voice-mode`, Zed on macOS). All CLI commands and all 10 skills work without running the MCP server.
 
 **Claude Code:**
 
@@ -174,23 +174,6 @@ The MCP server resolves the target project root in priority order:
 3. `process.cwd()` fallback (refusing `/` or `$HOME`)
 
 If multiple workspace roots are open in the same window, `arch_view` returns a structured error showing how to pin `SUPER_DEV_PROJECT_ROOT` in your MCP client config.
-
----
-
-## Optional Global Instructions Snippet (`AGENTS.md` / `CLAUDE.md`)
-
-Skills automatically teach agents how to use `super-dev upstream`, `super-dev spec`, and `super-dev thread` when those skills trigger. For lightweight ad-hoc task lists (`super-dev todo`) — and quick thread lookups on Zed/macOS — even when a skill isn't explicitly invoked, you can drop this snippet into your personal global instructions file (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/zed/AGENTS.md`, etc.):
-
-```markdown
-## Super Dev CLI Shortcuts
-- **Ad-hoc multi-step tasks (3+ steps, no active spec):** Track progress with `super-dev todo`:
-  - `super-dev todo write --goal "<goal>" --task "<step 1>" --task "<step 2>"` (update with `--id <id>`, `--done`, `--task`)
-  - `super-dev todo read` to inspect lists, `super-dev todo clear` to remove completed lists
-- **Searching past Zed conversations (macOS/Zed only):** Use `super-dev thread` when referencing prior sessions, decisions, or open sidebar chats:
-  - `super-dev thread active` / `super-dev thread list --project <name>`
-  - `super-dev thread search "<query>" --project <name>`
-  - `super-dev thread read <threadId> --offset 0 --max-messages 20`
-```
 
 ---
 
@@ -324,14 +307,15 @@ super-dev uninstall                                # Remove CLI and skill symlin
 
 ## Agent Skills Reference
 
-All 9 skills live under `skills/` and are symlinked into `~/.agents/skills/` by `super-dev update`.
+All 10 skills live under `skills/` and are selectively symlinked into `~/.agents/skills/` (and `~/.claude/skills/` if installed) by `super-dev install` / `super-dev update`.
 
 | Skill | CLI / Backend | Purpose |
 |---|---|---|
 | `upstream-merge` | `super-dev upstream` | Guided 7-phase selective upstream merge with exhaustive file review and visual diff approval guardrails |
 | `spec-plan` | `super-dev spec` | Pressure-test ideas, write EARS requirements, run requirements analysis, research design, and plan wave-based tasks |
 | `spec-execute` | `super-dev spec` | Orchestrate approved spec tasks across parallel sub-agents in wave dependency order with auto-commits |
-| `thread-history` | `super-dev thread` | Search and read past Zed agent conversations and active sidebar threads |
+| `thread-history` | `super-dev thread` | Search and read past Zed agent conversations and active sidebar threads *(Zed on macOS)* |
+| `todo` | `super-dev todo` | Create, update, read, and clear persistent todo lists for ad-hoc multi-step tasks outside of specs |
 | `agent-collab` | Native sub-agents (+ optional `super-dev thread`) | Autonomous multi-turn collaboration/debate between two specialized sub-agents, synthesized into an ADR |
 | `code-review` | Pure instructions | Adversarial dual-track review: parallel architecture audit + diff-scoped security/logic hunt with consensus synthesis |
 | `bug-hunt` | Pure instructions | Deep 8-stage adversarial vulnerability sweep with parallel hunters and independent disprovers |
@@ -445,7 +429,7 @@ From any project, run:
 super-dev update
 ```
 
-This syncs all 9 skills to `~/.agents/skills/`, pulls latest from git, rebuilds `dist/`, and verifies the `~/.local/bin/super-dev` symlink and `PATH`. Skills update immediately through symlinks; if you use the lean MCP server, restart it in your editor after MCP code or prompt changes.
+This syncs your selected skills to `~/.agents/skills/` (and `~/.claude/skills/` if installed), pulls latest from git, rebuilds `dist/`, and verifies the `~/.local/bin/super-dev` symlink and `PATH`. Skills update immediately through symlinks; if you use the lean MCP server, restart it in your editor after MCP code or prompt changes.
 
 ---
 
