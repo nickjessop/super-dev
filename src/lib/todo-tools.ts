@@ -7,31 +7,36 @@ import {
   unlinkSync,
 } from "fs";
 import { join } from "path";
-import { z } from "zod";
 
-import type { ToolDef } from "../types.js";
-import { ok, err } from "../types.js";
+import type { CommandResult } from "../types.js";
+import { cmdOk, cmdErr } from "../types.js";
 
 // ---------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------
 
-const TODO_DIR = join(process.env.HOME!, ".super-dev", "todo-lists");
+export function resolveTodoDir(override?: string): string {
+  return (
+    override ||
+    process.env.SUPER_DEV_TODO_DIR ||
+    join(process.env.HOME!, ".super-dev", "todo-lists")
+  );
+}
 
-function ensureDir(): void {
-  if (!existsSync(TODO_DIR)) mkdirSync(TODO_DIR, { recursive: true });
+function ensureDir(todoDir: string): void {
+  if (!existsSync(todoDir)) mkdirSync(todoDir, { recursive: true });
 }
 
 // ---------------------------------------------------------------------------
 // Data model
 // ---------------------------------------------------------------------------
 
-interface TodoTask {
+export interface TodoTask {
   description: string;
   done: boolean;
 }
 
-interface TodoList {
+export interface TodoList {
   id: string;
   goal: string;
   tasks: TodoTask[];
@@ -43,19 +48,19 @@ interface TodoList {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function listPath(id: string): string {
-  return join(TODO_DIR, `${id}.json`);
+function listPath(todoDir: string, id: string): string {
+  return join(todoDir, `${id}.json`);
 }
 
-function loadList(id: string): TodoList | null {
-  const p = listPath(id);
+function loadList(todoDir: string, id: string): TodoList | null {
+  const p = listPath(todoDir, id);
   if (!existsSync(p)) return null;
   return JSON.parse(readFileSync(p, "utf-8")) as TodoList;
 }
 
-function saveList(list: TodoList): void {
-  ensureDir();
-  writeFileSync(listPath(list.id), JSON.stringify(list, null, 2), "utf-8");
+function saveList(todoDir: string, list: TodoList): void {
+  ensureDir(todoDir);
+  writeFileSync(listPath(todoDir, list.id), JSON.stringify(list, null, 2), "utf-8");
 }
 
 function formatList(list: TodoList): string {
@@ -72,13 +77,13 @@ function formatList(list: TodoList): string {
   return lines.join("\n");
 }
 
-function loadAllLists(): TodoList[] {
-  ensureDir();
-  const files = readdirSync(TODO_DIR).filter((f: string) => f.endsWith(".json"));
+function loadAllLists(todoDir: string): TodoList[] {
+  if (!existsSync(todoDir)) return [];
+  const files = readdirSync(todoDir).filter((f: string) => f.endsWith(".json"));
   return files
     .map((f: string) => {
       try {
-        return JSON.parse(readFileSync(join(TODO_DIR, f), "utf-8")) as TodoList;
+        return JSON.parse(readFileSync(join(todoDir, f), "utf-8")) as TodoList;
       } catch {
         return null;
       }
@@ -107,112 +112,117 @@ function isCompleted(list: TodoList): boolean {
   return list.tasks.length > 0 && list.tasks.every((t) => t.done);
 }
 
+function generateUniqueId(todoDir: string): string {
+  let candidate = Date.now();
+  while (existsSync(listPath(todoDir, String(candidate)))) {
+    candidate += 1;
+  }
+  return String(candidate);
+}
+
 // ---------------------------------------------------------------------------
-// Tools
+// Commands
 // ---------------------------------------------------------------------------
 
-export const todoTools: ToolDef[] = [
-  {
-    name: "todo_write",
-    description:
-      "When undertaking a complex task with 3+ steps (and no active spec), create a todo list to track progress and keep the user informed. " +
-      "Omit id to create a new list; include id to update an existing one. " +
-      "Send the complete goal and tasks array each time (full replacement). " +
-      "Do not use this tool when executing a spec — specs have their own task tracking.",
-    schema: {
-      id: z.string().optional(),
-      goal: z.string(),
-      tasks: z.array(
-        z.object({ description: z.string(), done: z.boolean() }),
-      ),
-    },
-    handler: async (args) => {
-      const id = args.id as string | undefined;
-      const goal = args.goal as string;
-      const tasks = args.tasks as TodoTask[];
-      const now = new Date().toISOString();
+export async function todoRead(args?: {
+  id?: string;
+  todoDir?: string;
+}): Promise<CommandResult> {
+  const dir = resolveTodoDir(args?.todoDir);
+  const id = args?.id;
 
-      if (id) {
-        const existing = loadList(id);
-        if (!existing) return err(`Todo list not found: ${id}`);
-        existing.goal = goal;
-        existing.tasks = tasks;
-        existing.updatedAt = now;
-        saveList(existing);
-        return ok(formatList(existing));
-      }
+  if (id) {
+    const list = loadList(dir, id);
+    if (!list) return cmdErr(`Todo list not found: ${id}`, "NOT_FOUND", 1);
+    return cmdOk(formatList(list), { list });
+  }
 
-      const newId = Date.now().toString();
-      const list: TodoList = {
-        id: newId,
-        goal,
-        tasks,
-        createdAt: now,
-        updatedAt: now,
-      };
-      saveList(list);
-      return ok(formatList(list));
-    },
-  },
-  {
-    name: "todo_read",
-    description:
-      "Read a todo list by ID, or list all todo lists if no ID is provided.",
-    schema: {
-      id: z.string().optional(),
-    },
-    handler: async (args) => {
-      const id = args.id as string | undefined;
+  const lists = loadAllLists(dir);
+  return cmdOk(formatSummary(lists), { lists });
+}
 
-      if (id) {
-        const list = loadList(id);
-        if (!list) return err(`Todo list not found: ${id}`);
-        return ok(formatList(list));
-      }
+export async function todoWrite(args: {
+  id?: string;
+  goal: string;
+  tasks: TodoTask[];
+  todoDir?: string;
+}): Promise<CommandResult> {
+  const dir = resolveTodoDir(args.todoDir);
+  const { id, goal, tasks } = args;
+  const now = new Date().toISOString();
 
-      const lists = loadAllLists();
-      return ok(formatSummary(lists));
-    },
-  },
-  {
-    name: "todo_clear",
-    description:
-      "Clear todo lists. With id: delete one list. With all: true: delete everything. " +
-      "With no arguments: delete only completed lists.",
-    schema: {
-      id: z.string().optional(),
-      all: z.boolean().optional(),
-    },
-    handler: async (args) => {
-      const id = args.id as string | undefined;
-      const all = args.all as boolean | undefined;
+  if (id) {
+    const existing = loadList(dir, id);
+    if (!existing) return cmdErr(`Todo list not found: ${id}`, "NOT_FOUND", 1);
+    existing.goal = goal;
+    existing.tasks = tasks;
+    existing.updatedAt = now;
+    saveList(dir, existing);
+    return cmdOk(formatList(existing), { list: existing });
+  }
 
-      // Delete a specific list
-      if (id) {
-        const p = listPath(id);
-        if (!existsSync(p)) return err(`Todo list not found: ${id}`);
+  const newId = generateUniqueId(dir);
+  const list: TodoList = {
+    id: newId,
+    goal,
+    tasks,
+    createdAt: now,
+    updatedAt: now,
+  };
+  saveList(dir, list);
+  return cmdOk(formatList(list), { list });
+}
+
+export async function todoClear(args?: {
+  id?: string;
+  all?: boolean;
+  todoDir?: string;
+}): Promise<CommandResult> {
+  const dir = resolveTodoDir(args?.todoDir);
+  const id = args?.id;
+  const all = args?.all;
+
+  // Delete a specific list
+  if (id) {
+    const p = listPath(dir, id);
+    if (!existsSync(p)) return cmdErr(`Todo list not found: ${id}`, "NOT_FOUND", 1);
+    unlinkSync(p);
+    return cmdOk(`Deleted todo list ${id}.`, {
+      deletedCount: 1,
+      deletedIds: [id],
+    });
+  }
+
+  // Delete all lists
+  if (all) {
+    const lists = loadAllLists(dir);
+    const deletedIds: string[] = [];
+    for (const list of lists) {
+      const p = listPath(dir, list.id);
+      if (existsSync(p)) {
         unlinkSync(p);
-        return ok(`Deleted todo list ${id}.`);
+        deletedIds.push(list.id);
       }
+    }
+    return cmdOk(`Deleted ${deletedIds.length} todo list(s).`, {
+      deletedCount: deletedIds.length,
+      deletedIds,
+    });
+  }
 
-      // Delete all lists
-      if (all) {
-        const lists = loadAllLists();
-        for (const list of lists) {
-          const p = listPath(list.id);
-          if (existsSync(p)) unlinkSync(p);
-        }
-        return ok(`Deleted ${lists.length} todo list(s).`);
-      }
-
-      // Delete only completed lists
-      const lists = loadAllLists();
-      const completed = lists.filter(isCompleted);
-      for (const list of completed) {
-        const p = listPath(list.id);
-        if (existsSync(p)) unlinkSync(p);
-      }
-      return ok(`Deleted ${completed.length} completed todo list(s).`);
-    },
-  },
-];
+  // Delete only completed lists
+  const lists = loadAllLists(dir);
+  const completed = lists.filter(isCompleted);
+  const deletedIds: string[] = [];
+  for (const list of completed) {
+    const p = listPath(dir, list.id);
+    if (existsSync(p)) {
+      unlinkSync(p);
+      deletedIds.push(list.id);
+    }
+  }
+  return cmdOk(`Deleted ${deletedIds.length} completed todo list(s).`, {
+    deletedCount: deletedIds.length,
+    deletedIds,
+  });
+}

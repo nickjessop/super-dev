@@ -1,11 +1,11 @@
 ---
 name: agent-collab
-description: "Autonomous multi-turn collaboration and debate between two sub-agents to resolve architectural, design, or implementation questions using Zed's native spawn_agent."
+description: "Autonomous multi-turn collaboration and debate between two sub-agents to resolve architectural, design, or implementation questions using your agent's native sub-agent tool."
 ---
 
 # Autonomous Multi-Turn Agent Collaboration & Debate
 
-Conduct an autonomous multi-turn debate or working session between two sub-agents using Zed's native `spawn_agent`. The hosting agent acts as the **Moderator & Synthesizer**, orchestrating back-and-forth rounds between two specialized perspectives until convergence, with zero copy-pasting required from the user.
+Conduct an autonomous multi-turn debate or working session between two sub-agents using your client's native sub-agent tool (e.g., `spawn_agent` in Zed, `Agent` in Claude Code, or equivalent). The hosting agent acts as the **Moderator & Synthesizer**, orchestrating back-and-forth rounds between two specialized perspectives until convergence, with zero copy-pasting required from the user.
 
 ## Core Principles
 
@@ -30,7 +30,7 @@ Before launching the debate, clarify the problem and gather necessary codebase f
 1. **State the Core Dilemma**: Formulate a crisp, 1-2 sentence technical question or trade-off to resolve.
 2. **Collect Codebase Ground Truth**:
    - Inspect relevant existing code, schemas, or configurations with `grep` and `read_file`.
-   - If the user referenced another active conversation, retrieve it using `thread_list(active_only: true)` and `thread_read`.
+   - If the user referenced another active Zed conversation (on macOS), retrieve it using `super-dev thread active` and `super-dev thread read <threadId>`.
 3. **Define Success Criteria**: What constitutes a finished decision? (e.g., selected approach, agreed interface, migration strategy, risk mitigation).
 
 ## Step 2 — Select Agent Personas

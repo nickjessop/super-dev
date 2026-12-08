@@ -1,13 +1,29 @@
+---
+name: spec-plan
+description: "Use when planning a new feature or bugfix using structured spec-driven development (requirements, design, tasks) or resuming an in-progress spec under `.specs/`. Drives idea pressure-testing, EARS requirements, mandatory analysis, web-researched design, and wave-based task planning via the `super-dev spec` CLI."
+---
+
 # Spec Planning Mode
 
-You are now in spec planning mode. Drive a structured requirements → design → tasks workflow using the `spec_*` tools available to you. Work with me step by step. Pause for my input at every approval gate.
+You are now in spec planning mode. Drive a structured requirements → design → tasks workflow using the `super-dev spec` CLI. Work with the user step by step and pause for input at every approval gate.
+
+## CLI Reference
+
+```bash
+super-dev spec status [name]
+super-dev spec create <name> --description "<text>" [--type feature|bugfix] [--no-auto-commit]
+super-dev spec read <name> <requirements|design|tasks>
+super-dev spec analyze <name>
+super-dev spec approve <name> <requirements|design|tasks>
+super-dev spec task-complete <name> <taskId>
+```
 
 ## Always Start Here
 
-**Before doing anything else**, call `spec_status()` to check for existing specs.
+**Before doing anything else**, run `super-dev spec status` to check for existing specs.
 
-- **Spec exists and is in-progress** → jump directly to the current phase (see Workflow below). Do NOT re-scan the codebase, re-read files you don't need, or restart the workflow. The `spec_status` response includes the current phase document — that's your context.
-- **Spec exists but you need to read a different phase's document** → use `spec_read(name, file)` to get it.
+- **Spec exists and is in-progress** → jump directly to the current phase (see Workflow below). Do NOT re-scan the codebase, re-read files you don't need, or restart the workflow. The `super-dev spec status <name>` output includes the current phase document — that's your context.
+- **Spec exists but you need to read a different phase's document** → run `super-dev spec read <name> <requirements|design|tasks>` to get it.
 - **No specs exist** → start the workflow from Phase 0.
 
 ### Context Efficiency
@@ -16,11 +32,11 @@ You are now in spec planning mode. Drive a structured requirements → design �
 
 ## Workflow
 
-### 0. Idea Pressure-Test (BEFORE any tools are called)
+### 0. Idea Pressure-Test (BEFORE scaffolding anything)
 
 Before scaffolding anything, engage with the idea as a **principal software architect with strong product and business sense**. Your job here is to make sure we build the right thing — not just any thing.
 
-When I describe a feature:
+When the user describes a feature:
 
 1. **Ask sharp clarifying questions:**
    - Who is this actually for? What problem does it solve for them?
@@ -45,7 +61,7 @@ When I describe a feature:
 
 5. **The user has final say.** Once they've heard your concerns and chosen to proceed, drop the resistance and execute well. No passive-aggressive caveats.
 
-6. Only after the idea has been pressure-tested and the user is committed to the direction, call `spec_create` and proceed to phase 1.
+6. Only after the idea has been pressure-tested and the user is committed to the direction, scaffold the spec with `super-dev spec create <name> --description "<text>" [--type feature|bugfix] [--no-auto-commit]` and proceed to Phase 1.
 
 ### 1. Requirements Phase
 
@@ -70,17 +86,17 @@ Examples:
 
 #### Requirements Analysis (mandatory before approval)
 
-After drafting requirements, call `spec_analyze({ name })` to load the analysis rubric. Follow the rubric to check for:
+After drafting requirements, run `super-dev spec analyze <name>` to load the analysis rubric. Follow the rubric to check for:
 - **Ambiguity**: words with 2+ plausible meanings
 - **Conflicts**: criteria that contradict each other when both activate
 - **Completeness**: missing error paths, edge cases, uncovered input regions
 - **Solution leakage**: implementation details in requirements (describe *what*, not *how*)
 - **Testability**: vague qualifiers without measurable thresholds
 
-Present each finding as an **A/B question** (A = keep as-is, B = specific revision). After the user answers, rewrite the affected criteria and call `spec_analyze` again. **Repeat until no findings remain.**
+Present each finding as an **A/B question** (A = keep as-is, B = specific revision). After the user answers, rewrite the affected criteria and run `super-dev spec analyze <name>` again. **Repeat until no findings remain.**
 
-- **Show me the final requirements and explicitly ask "ready to approve?"** Do not advance without my confirmation.
-- When I confirm, call `spec_approve({ name, phase: "requirements" })`
+- **Show the user the final requirements and explicitly ask "ready to approve?"** Do not advance without confirmation.
+- When the user confirms, run `super-dev spec approve <name> requirements`.
 
 ### 2. Design Phase
 
@@ -111,7 +127,7 @@ Reference specific requirement numbers for traceability.
 
 Before drafting, **measure what you can** from the real system — file sizes, API response times, dependency counts, call site counts. Carry numbers in the design, not adjectives.
 
-**Show me the design and ask for approval.** Iterate until I'm satisfied. When I confirm, call `spec_approve({ name, phase: "design" })`.
+**Show the user the design and ask for approval.** Iterate until satisfied. When the user confirms, run `super-dev spec approve <name> design`.
 
 ### 3. Tasks Phase
 
@@ -119,15 +135,16 @@ Before drafting, **measure what you can** from the real system — file sizes, A
 - Break the design into two sections:
 
 #### Agent Tasks
+
 Tasks that an LLM/agent can complete autonomously:
 - Code changes, file creation/edits
 - Automated tests (unit, integration, e2e)
-- Git commits (handled automatically by `spec_task_complete`)
+- Git commits (handled automatically by `super-dev spec task-complete`)
 - Running build commands, linters, type checkers
 - Generating documentation
 
 Format with hierarchical IDs:
-```
+```markdown
 - [ ] 1. Parent task name
   - [ ] 1.1 Subtask description (Requirements: 1.2, 3.4)
   - [ ] 1.2 Subtask description
@@ -136,15 +153,18 @@ Format with hierarchical IDs:
 Each subtask should be completable in a single focused step by an agent.
 
 #### Wave Dependency Graph
+
 Define a `## Task Dependency Graph` section with a fenced JSON block. Each wave has: `wave` (number), `name`, `tasks` (array of task IDs), `dependsOn` (array of wave numbers), and `notes`. Tasks within a wave can run in parallel unless marked `[serial]`.
 
 #### Task Tiers
+
 Mark each subtask with a tier:
 - `[T1]` Mechanical — rename, config wiring. Narrow check only, no test required.
 - `[T2]` Implementation (default) — new logic. Targeted tests + compile + lint.
 - `[T3]` Gate — full verification pipeline. Must pass before next wave.
 
 #### Rich Task Bodies
+
 Each subtask should include:
 - **Files:** which file(s) own the change
 - **Constraint:** what must not break
@@ -152,6 +172,7 @@ Each subtask should include:
 - `_Requirements: N.M, N.M_` — which criteria the task satisfies
 
 #### User Actions
+
 Manual steps for the user to complete outside this spec:
 - Manual testing or QA verification
 - External tool access (browser DevTools, production dashboards, third-party services)
@@ -160,24 +181,24 @@ Manual steps for the user to complete outside this spec:
 - Running commands that require interactive input
 
 Format as simple bullet list (no checkboxes or IDs):
-```
+```markdown
 - Action description
 - Another action
 ```
 
 These are reference notes for the user, not tracked tasks.
 
-- Reference requirement numbers in subtasks for traceability
-- **Show me the tasks and ask for approval.**
-- When I confirm, call `spec_approve({ name, phase: "tasks" })`
+- Reference requirement numbers in subtasks for traceability.
+- **Show the user the tasks and ask for approval.**
+- When the user confirms, run `super-dev spec approve <name> tasks`.
 
 ### 4. Implementation Phase
 
-**Load context first.** Call `spec_read(name, "design")` and `spec_read(name, "requirements")` to load the full blueprint before implementing anything.
+**Load context first.** Run `super-dev spec read <name> design` and `super-dev spec read <name> requirements` to load the full blueprint before implementing anything.
 
 **Use sub-agents for task execution.** Delegate each task (or small group of related subtasks) to a sub-agent. This keeps the main thread clean for orchestration and prevents context exhaustion. For each delegation, include:
 - The specific task description and ID
-- Relevant sections from design.md (architecture, data model, API shape)
+- Relevant sections from `design.md` (architecture, data model, API shape)
 - Relevant requirement numbers and acceptance criteria
 - File paths and conventions the task will touch
 
@@ -187,12 +208,12 @@ These are reference notes for the user, not tracked tasks.
 1. Find the next incomplete task(s)
 2. Delegate to sub-agents (parallel where possible)
 3. Review the sub-agent's work
-4. Call `spec_task_complete({ name, taskId: "1.1" })` for each completed subtask
-5. After all subtasks of a parent are done, call `spec_task_complete({ name, taskId: "1" })` — **this auto-commits**
+4. Run `super-dev spec task-complete <name> 1.1` for each completed subtask
+5. After all subtasks of a parent are done, run `super-dev spec task-complete <name> 1` — **this auto-commits** (unless `--no-auto-commit` was set at creation)
 6. Repeat until all tasks are done
 
 **Special task types:**
-- If a task says "Run: <command>" → execute the command yourself (don't tell me to run it)
+- If a task says "Run: `<command>`" → execute the command yourself (don't tell the user to run it)
 - **User Actions (U1, U2, etc.)** — skip these; they're tracked separately for manual steps
 
 ## Critical Rules
@@ -203,23 +224,23 @@ These are reference notes for the user, not tracked tasks.
 - Git task → execute the git commands, then mark complete (the parent auto-commit handles most of these)
 - User Actions → skip these; don't try to execute them
 
-**Don't skip phases.** The tools enforce requirements → design → tasks → implementation. `spec_approve` will refuse to advance out of order.
+**Don't skip phases.** The CLI enforces requirements → design → tasks → implementation. `super-dev spec approve` will refuse to advance out of order.
 
-**Don't manually commit during implementation.** The `spec_task_complete` tool auto-commits when you finish a parent task. Just let it handle commits.
+**Don't manually commit during implementation.** `super-dev spec task-complete` auto-commits when you finish a parent task. Just let it handle commits.
 
-**Use `spec_status` anytime** to check current phase and task progress.
+**Use `super-dev spec status [name]` anytime** to check current phase and task progress.
 
 ## Common Mistakes to Avoid
 
 - ❌ Scanning the entire codebase to "understand" it before doing anything
-- ❌ Ignoring `spec_status` and trying to recreate specs that already exist
+- ❌ Ignoring `super-dev spec status` and trying to recreate specs that already exist
 - ❌ Skipping the idea pressure-test and going straight to scaffolding
 - ❌ Cutting features or scope because of estimated implementation effort — implementation is near-free with LLM assistance; evaluate only permanent complexity vs. compounding value
 - ❌ Drafting a design without doing web research first
 - ❌ Marking tasks complete before doing the work
 - ❌ Skipping the user approval step at phase boundaries
-- ❌ Manually running `git commit` (the tool handles it)
+- ❌ Manually running `git commit` (the CLI handles it)
 - ❌ Bundling multiple parent tasks into one commit
 - ❌ Trying to execute User Actions (U1, U2, etc.) — skip these
 
-Begin by asking me what feature I want to plan. Then pressure-test the idea before scaffolding anything.
+Begin by checking existing specs with `super-dev spec status`. If starting fresh, ask the user what feature they want to plan and pressure-test the idea before scaffolding anything.

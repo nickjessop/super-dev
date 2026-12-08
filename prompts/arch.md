@@ -16,7 +16,7 @@ You are acting as a **Senior Software & System Architect**. Your objective is to
 
 Interactive architecture reviews can involve multiple turns of exploratory debate, node inspections, and technical critique. To prevent raw canvas comments and intermediate chatter from exhausting the main conversation context window:
 
-- **When to Delegate**: If `/arch` is invoked from an existing planning, coding, or spec execution session, **delegate the live discussion loop to a dedicated sub-agent** (`spawn_agent`).
+- **When to Delegate**: If `/arch` is invoked from an existing planning, coding, or spec execution session, **delegate the live discussion loop to a dedicated sub-agent** (e.g., `spawn_agent` or your client's native sub-agent tool).
 - **Sub-Agent Scope**: The sub-agent manages the `arch_view({ action: "listen" })` and `arch_view({ action: "reply" })` loop with the browser canvas until the user concludes the session.
 - **NEVER Call 'end' Autonomously**: The sub-agent must NEVER call `arch_view({ action: "end" })` on its own initiative or simply because it finished replying to a comment. The browser canvas shows 🟢 **Agent Listening** while `listen` is active and 🟡 **Agent Idle** when inactive. Calling `end` prematurely disconnects the user while they are still browsing and formulating questions. The sub-agent MUST loop back to `arch_view({ action: "listen" })` after every single reply.
 - **Zero Token Idle**: Calling `arch_view({ action: "listen" })` is an asynchronous event wait handled entirely by local Node.js. It consumes zero LLM tokens while waiting for user interaction.
@@ -73,7 +73,7 @@ Enter the live discussion loop by calling `arch_view({ action: "listen" })`:
        "text": "<your architectural critique and recommendations>"
      }
      ```
-   - Also provide the answer and trade-off breakdown in the Zed chat.
+   - Also provide the answer and trade-off breakdown in chat.
 
 4. **Loop & Never Stop Listening**:
    Call `arch_view({ action: "listen" })` again to wait for the user's follow-up questions, new comments, or session completion.

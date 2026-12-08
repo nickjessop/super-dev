@@ -1,40 +1,53 @@
 ---
-title: System Architecture Overview
+title: Super Dev Architecture Overview
 ---
 
-# System Architecture Overview
+# Super Dev Architecture Overview
 
 ```mermaid
 flowchart TD
-  subgraph Ingestion [Ingestion Layer]
-    API[API Gateway]:::existing
-    Queue[Event Bus]:::new
-  end
-  subgraph Processing [Processing Core]
-    Worker[Worker Pool]:::new
-    DB[(Primary Database)]:::existing
+  subgraph Agents [AI Coding Agents]
+    Client[Claude Code / Codex / Zed / Kiro CLI]:::existing
+    Skills[Agent Skills ~/.agents/skills/]:::new
   end
 
-  API --> Queue
-  Queue --> Worker
-  Worker --> DB
+  subgraph CLI [CLI-First Layer]
+    Launcher[cli.sh / dist/cli.js]:::new
+    Dispatch[src/cli/* Dispatchers]:::new
+    CoreLib[src/lib/* Domain Modules]:::existing
+  end
+
+  subgraph MCP [Lean MCP Server]
+    McpSrv[run.sh / dist/index.js]:::existing
+    Arch[arch_view + Local Canvas Server]:::existing
+    Voice[voice_mode + TTS Watcher]:::existing
+  end
+
+  Client --> Skills
+  Skills --> Launcher
+  Client --> Launcher
+  Launcher --> Dispatch
+  Dispatch --> CoreLib
+  Client --> McpSrv
+  McpSrv --> Arch
+  McpSrv --> Voice
 
   classDef existing fill:#1e293b,stroke:#64748b,stroke-width:2px,color:#f8fafc;
   classDef new fill:#1e3a8a,stroke:#3b82f6,stroke-width:2px,color:#f8fafc;
 ```
 
-## 1. API Gateway
-Status: existing
-Summary: Handles external ingress, authentication, and request routing.
-
-## 2. Event Bus
+## 1. Agent Skills
 Status: new
-Summary: Decouples intake from processing with persistent buffering.
+Summary: 9 progressive-disclosure SKILL.md workflows in `skills/` symlinked to `~/.agents/skills/` by `super-dev update`, loaded on demand with minimal standing context cost.
 
-## 3. Worker Pool
+## 2. CLI-First Layer
 Status: new
-Summary: Scalable asynchronous execution workers.
+Summary: Zero-dependency Node CLI (`src/cli.ts` + `src/cli/*`, wrapped by Node-version-safe `cli.sh`) providing deterministic exit codes (`0`/`1`/`2`), `--cwd`, `--json`, and live-streaming verification gates without MCP timeouts.
 
-## 4. Primary Database
+## 3. Domain Modules
 Status: existing
-Summary: Relational database storing core transactional entities.
+Summary: Pure typed workflow engines in `src/lib/` (`upstream-tools`, `spec-tools`, `thread-history`, `todo-tools`, `update-tools`) returning structured `CommandResult<T>` payloads.
+
+## 4. Lean MCP Server
+Status: existing
+Summary: Dedicated minimal MCP server (`src/index.ts`, wrapped by `run.sh`) exposing strictly the 2 interactive stateful tools (`arch_view`, `voice_mode`) and 2 allowlisted prompts (`arch`, `toggle-voice-mode`).

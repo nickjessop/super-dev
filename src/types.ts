@@ -3,7 +3,35 @@
 import type { z } from "zod";
 
 // ---------------------------------------------------------------------------
-// MCP tool primitives
+// CLI command primitives
+// ---------------------------------------------------------------------------
+
+/** Standard CLI command result carrying human text and structured JSON payload */
+export interface CommandResult<
+  T extends Record<string, unknown> = Record<string, unknown>,
+> {
+  ok: boolean;
+  text: string;
+  data?: T;
+  errorCode?: string;
+  exitCode?: number;
+}
+
+/** Optional live output streams for long-running shell gates */
+export interface GateStream {
+  stdout: NodeJS.WritableStream;
+  stderr: NodeJS.WritableStream;
+}
+
+/** Context object passed to CLI command handlers */
+export interface CliContext {
+  readonly projectRoot: string;
+  readonly json: boolean;
+  readonly stream?: GateStream;
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool primitives (used by interactive MCP tools: arch_view, voice_mode)
 // ---------------------------------------------------------------------------
 
 /** MCP text content item */
@@ -283,26 +311,6 @@ export interface MergeState {
 }
 
 // ---------------------------------------------------------------------------
-// Deprecation watch (.super-dev/flags.json)
-// ---------------------------------------------------------------------------
-
-export interface DeprecationFlag {
-  firstSeen: string;
-  clientVersion: string | null;
-}
-
-export type DeprecationFlags = Record<string, DeprecationFlag>;
-
-export interface DeprecationWatchOptions {
-  readonly projectRoot: string;
-  getClientInfo: () => unknown;
-}
-
-export interface DeprecationWatcher {
-  onResourcesUsed: () => void;
-}
-
-// ---------------------------------------------------------------------------
 // Thread data (Zed threads.db)
 // ---------------------------------------------------------------------------
 
@@ -332,20 +340,6 @@ export interface ThreadData {
 }
 
 // ---------------------------------------------------------------------------
-// Rules (.rules/*.md)
-// ---------------------------------------------------------------------------
-
-export type RuleInclusion = "always" | "auto" | "manual";
-
-export interface ParsedRule {
-  name: string;
-  description: string;
-  inclusion: RuleInclusion;
-  globs: string[];
-  body: string;
-}
-
-// ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
@@ -355,4 +349,19 @@ export function ok(text: string): ToolResult {
 
 export function err(text: string): ToolResult {
   return { content: [{ type: "text", text }], isError: true };
+}
+
+export function cmdOk<T extends Record<string, unknown>>(
+  text: string,
+  data?: T,
+): CommandResult<T> {
+  return { ok: true, text, data, exitCode: 0 };
+}
+
+export function cmdErr(
+  text: string,
+  errorCode = "ERROR",
+  exitCode = 1,
+): CommandResult {
+  return { ok: false, text, errorCode, exitCode };
 }

@@ -16,16 +16,13 @@ import {
   writeFileSync,
 } from "fs";
 import { dirname, join } from "path";
-import { z } from "zod";
 
 import {
-  type AppContext,
+  type CommandResult,
   type SpecPhase,
   type SpecState,
-  type ToolDef,
-  type ToolResult,
-  ok,
-  err,
+  cmdOk,
+  cmdErr,
 } from "../types.js";
 
 const PHASES = [
@@ -255,26 +252,26 @@ function getChildTasks(
   return children;
 }
 
-// ---------------------------------------------------------------------------
-// Tool schemas & handlers
-// ---------------------------------------------------------------------------
+function getTaskProgress(
+  projectRoot: string,
+  name: string,
+): { completed: number; total: number } | undefined {
+  const tasksFile = join(specPath(projectRoot, name), "tasks.md");
+  if (!existsSync(tasksFile)) return undefined;
+  const content = readFileSync(tasksFile, "utf-8");
+  const tasks = content
+    .split("\n")
+    .map(parseTask)
+    .filter((t): t is ParsedTask => t !== null);
+  const total = tasks.length;
+  if (total === 0) return undefined;
+  const completed = tasks.filter((t) => t.completed).length;
+  return { completed, total };
+}
 
-export const specCreateSchema = {
-  name: z
-    .string()
-    .regex(/^[a-z0-9-]+$/, "lowercase letters, numbers, hyphens only"),
-  description: z.string().describe("One-line summary of the feature"),
-  autoCommit: z
-    .boolean()
-    .optional()
-    .describe(
-      "Enable automatic git commits when parent tasks complete (default: true). Set to false to disable auto-commits.",
-    ),
-  specType: z
-    .enum(["feature", "bugfix"])
-    .optional()
-    .describe('Spec type: "feature" (default) or "bugfix". Bugfix specs use a different requirements template.'),
-};
+// ---------------------------------------------------------------------------
+// Command handlers
+// ---------------------------------------------------------------------------
 
 export async function specCreate(
   {
@@ -282,9 +279,21 @@ export async function specCreate(
     description,
     autoCommit,
     specType,
-  }: { name: string; description: string; autoCommit?: boolean; specType?: "feature" | "bugfix" },
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  }: {
+    name: string;
+    description: string;
+    autoCommit?: boolean;
+    specType?: "feature" | "bugfix";
+  },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
+  if (!/^[a-z0-9-]+$/.test(name)) {
+    return cmdErr(
+      `Invalid spec name '${name}': use lowercase letters, numbers, and hyphens only.`,
+      "INVALID_NAME",
+    );
+  }
+
   const dir = specPath(projectRoot, name);
   if (existsSync(dir)) {
     return specStatus({ name }, { projectRoot });
@@ -339,31 +348,54 @@ export async function specCreate(
     ...(specType === "bugfix" ? { specType: "bugfix" as const } : {}),
   });
 
-  return ok(
-    `Created spec '${name}' at ${dir}\n\nFiles:\n  - requirements.md (current phase)\n  - design.md\n  - tasks.md\n  - state.json\n\nNext: fill out requirements.md, then call spec_approve to advance.`,
+  return cmdOk(
+    `Created spec '${name}' at ${dir}\n\nFiles:\n  - requirements.md (current phase)\n  - design.md\n  - tasks.md\n  - state.json\n\nNext: fill out requirements.md, then run \`super-dev spec approve ${name} requirements\` to advance.`,
+    {
+      name,
+      dir,
+      phase: "requirements" as const,
+      specType: specType ?? "feature",
+      autoCommit: autoCommit !== false,
+    },
   );
 }
 
-export const specStatusSchema = {
-  name: z
-    .string()
-    .optional()
-    .describe("Spec name. If omitted, lists all specs."),
-};
-
 export async function specStatus(
   { name }: { name?: string },
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
   if (!name) {
     const root = specsRoot(projectRoot);
-    if (!existsSync(root)) return ok("No specs yet. Use spec_create to start.");
+    if (!existsSync(root)) {
+      return cmdOk(
+        `No specs yet. Run \`super-dev spec create <name> --description "<summary>"\` to start.`,
+        { specs: [] },
+      );
+    }
     const specs = readdirSync(root).filter((d) => {
       return loadState(projectRoot, d) !== null;
     });
-    if (specs.length === 0) return ok("No specs yet.");
+    if (specs.length === 0) return cmdOk("No specs yet.", { specs: [] });
+    const specEntries: Array<{
+      name: string;
+      phase: SpecPhase;
+      description: string;
+      approved: SpecState["approved"];
+      progress?: { completed: number; total: number };
+    }> = [];
     const lines = specs.map((s) => {
       const state = loadState(projectRoot, s)!;
+      const progress =
+        state.phase === "implementation" || state.phase === "done"
+          ? getTaskProgress(projectRoot, s)
+          : undefined;
+      specEntries.push({
+        name: s,
+        phase: state.phase,
+        description: state.description,
+        approved: state.approved,
+        ...(progress ? { progress } : {}),
+      });
       const nextAction: string =
         (
           {
@@ -377,18 +409,18 @@ export async function specStatus(
       const typeLabel = state.specType === "bugfix" ? " [bugfix]" : "";
       return `  - ${s}${typeLabel} [phase: ${state.phase}] — ${state.description || "no description"}\n    Next: ${nextAction}`;
     });
-    return ok(`Specs:\n${lines.join("\n")}`);
+    return cmdOk(`Specs:\n${lines.join("\n")}`, { specs: specEntries });
   }
 
   const state = loadState(projectRoot, name);
-  if (!state) return err(`Spec '${name}' not found.`);
+  if (!state) return cmdErr(`Spec '${name}' not found.`, "SPEC_NOT_FOUND");
 
   const phaseInstructions: Record<SpecPhase, string[]> = {
     requirements: [
       `## Next Steps`,
       `1. Edit .specs/${name}/requirements.md — define functional requirements, non-functional requirements, and out-of-scope items`,
       `2. Show the user the requirements and ask "ready to approve?"`,
-      `3. When confirmed, call spec_approve(name: "${name}", phase: "requirements")`,
+      `3. When confirmed, run \`super-dev spec approve ${name} requirements\``,
       ``,
       `Do NOT advance without explicit user approval.`,
     ],
@@ -399,7 +431,7 @@ export async function specStatus(
       `3. Edit .specs/${name}/design.md — cover architecture, data model, API design, components, error handling, security`,
       `4. Include a Sources & References section citing the resources you consulted`,
       `5. Show the user the design and ask "ready to approve?"`,
-      `6. When confirmed, call spec_approve(name: "${name}", phase: "design")`,
+      `6. When confirmed, run \`super-dev spec approve ${name} design\``,
       ``,
       `Do NOT advance without explicit user approval.`,
     ],
@@ -412,7 +444,7 @@ export async function specStatus(
       `3. Format User Actions as bullet list: "- Action description"`,
       `4. Reference requirement numbers for traceability`,
       `5. Show the user the tasks and ask "ready to approve?"`,
-      `6. When confirmed, call spec_approve(name: "${name}", phase: "tasks")`,
+      `6. When confirmed, run \`super-dev spec approve ${name} tasks\``,
       ``,
       `Do NOT advance without explicit user approval.`,
     ],
@@ -420,7 +452,7 @@ export async function specStatus(
       `## Next Steps`,
       ``,
       `### 1. Load context first`,
-      `Before implementing anything, call spec_read(name: "${name}", file: "design") and spec_read(name: "${name}", file: "requirements") to understand the full blueprint. The design document defines HOW to implement; the requirements define WHAT success looks like.`,
+      `Before implementing anything, run \`super-dev spec read ${name} design\` and \`super-dev spec read ${name} requirements\` to understand the full blueprint. The design document defines HOW to implement; the requirements define WHAT success looks like.`,
       ``,
       `### 2. Execute tasks using sub-agents`,
       `Use sub-agents (spawn_agent / delegate) for each task or small group of related subtasks. This keeps the main thread clean for orchestration and prevents context exhaustion.`,
@@ -432,7 +464,7 @@ export async function specStatus(
       `- The project's file paths and conventions the task will touch`,
       ``,
       `### 3. Task completion rules`,
-      `- After a sub-agent finishes, verify the work, then call spec_task_complete(name: "${name}", taskId: "<id>")`,
+      `- After a sub-agent finishes, verify the work, then run \`super-dev spec task-complete ${name} <id>\``,
       `- NEVER skip any tasks. Complete every task in order, including commit-related tasks.`,
       `- For parent tasks: complete all subtasks first, then complete the parent`,
       `- When auto-commit is enabled (default), completing a parent task automatically creates a git commit`,
@@ -467,22 +499,12 @@ export async function specStatus(
     lines.push(`  - type: ${state.specType}`);
   }
 
-  if (state.phase === "implementation" || state.phase === "done") {
-    const tasksFile = join(specPath(projectRoot, name), "tasks.md");
-    if (existsSync(tasksFile)) {
-      const content = readFileSync(tasksFile, "utf-8");
-      const tasks = content
-        .split("\n")
-        .map(parseTask)
-        .filter((t): t is ParsedTask => t !== null);
-
-      const total = tasks.length;
-      const done = tasks.filter((t) => t.completed).length;
-
-      if (total > 0) {
-        lines.push(``, `Tasks: ${done}/${total} complete`);
-      }
-    }
+  const progress =
+    state.phase === "implementation" || state.phase === "done"
+      ? getTaskProgress(projectRoot, name)
+      : undefined;
+  if (progress) {
+    lines.push(``, `Tasks: ${progress.completed}/${progress.total} complete`);
   }
 
   if (instructions.length > 0) {
@@ -492,12 +514,21 @@ export async function specStatus(
   const phaseFile =
     state.phase === "implementation" ? "tasks.md" : `${state.phase}.md`;
   const phaseFilePath = join(specPath(projectRoot, name), phaseFile);
+  let document: string | null = null;
   if (existsSync(phaseFilePath)) {
     const content = readFileSync(phaseFilePath, "utf-8");
+    document = content;
     lines.push(``, `--- ${phaseFile} ---`, content);
   }
 
-  return ok(lines.join("\n"));
+  return cmdOk(lines.join("\n"), {
+    name,
+    phase: state.phase,
+    description: state.description,
+    approved: state.approved,
+    ...(progress ? { progress } : {}),
+    document,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -819,13 +850,6 @@ function validateCoverage(reqContent: string, tasksContent: string): ValidationE
   return errors;
 }
 
-export const specApproveSchema = {
-  name: z.string(),
-  phase: z
-    .enum(["requirements", "design", "tasks"])
-    .describe("Phase to mark approved"),
-};
-
 type ApprovablePhase = "requirements" | "design" | "tasks";
 
 const NEXT_PHASE: Record<ApprovablePhase, SpecPhase> = {
@@ -836,22 +860,23 @@ const NEXT_PHASE: Record<ApprovablePhase, SpecPhase> = {
 
 const PHASE_GUIDANCE: Record<SpecPhase, string> = {
   requirements: "",
-  design: `Next: read and fill out design.md, then call spec_approve(name: "<name>", phase: "design") when ready.`,
-  tasks: `Next: read and fill out tasks.md with implementation tasks, then call spec_approve(name: "<name>", phase: "tasks") when ready.`,
-  implementation: `Next: implement the tasks. Use spec_task_complete to mark tasks done as you go.`,
+  design: `Next: read and fill out design.md, then run \`super-dev spec approve <name> design\` when ready.`,
+  tasks: `Next: read and fill out tasks.md with implementation tasks, then run \`super-dev spec approve <name> tasks\` when ready.`,
+  implementation: `Next: implement the tasks. Run \`super-dev spec task-complete <name> <taskId>\` to mark tasks done as you go.`,
   done: `Spec is complete. No further action needed.`,
 };
 
 export async function specApprove(
-  { name, phase }: { name: string; phase: ApprovablePhase },
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  { name, phase }: { name: string; phase: "requirements" | "design" | "tasks" },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
   const state = loadState(projectRoot, name);
-  if (!state) return err(`Spec '${name}' not found.`);
+  if (!state) return cmdErr(`Spec '${name}' not found.`, "SPEC_NOT_FOUND");
 
   if (state.phase !== phase) {
-    return err(
+    return cmdErr(
       `Cannot approve '${phase}' — current phase is '${state.phase}'. Approve in order.`,
+      "INVALID_PHASE",
     );
   }
 
@@ -890,8 +915,9 @@ export async function specApprove(
       const errorList = allErrors
         .map((e) => `  ${e.rule}: ${e.message}`)
         .join("\n");
-      return err(
+      return cmdErr(
         `Cannot approve '${phase}' — ${allErrors.length} validation error(s):\n\n${errorList}`,
+        "VALIDATION_FAILED",
       );
     }
   }
@@ -904,56 +930,78 @@ export async function specApprove(
 
   saveState(projectRoot, name, state);
 
-  const guidance = PHASE_GUIDANCE[next].replace("<name>", name);
+  const guidance = PHASE_GUIDANCE[next].replaceAll("<name>", name);
 
-  return ok(
+  return cmdOk(
     `Approved '${phase}' for spec '${name}'. Phase advanced to '${next}'.\n\n${guidance}`,
+    {
+      name,
+      approvedPhase: phase,
+      phase: next,
+      approved: state.approved,
+    },
   );
 }
 
-export const specTaskCompleteSchema = {
-  name: z.string(),
-  taskId: z.string().describe("Task ID like '1' or '1.2'"),
-};
-
 export async function specTaskComplete(
   { name, taskId: rawTaskId }: { name: string; taskId: string },
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
   const taskId = rawTaskId.replace(/\.$/, "");
   const state = loadState(projectRoot, name);
-  if (!state) return err(`Spec '${name}' not found.`);
+  if (!state) return cmdErr(`Spec '${name}' not found.`, "SPEC_NOT_FOUND");
   if (state.phase !== "implementation") {
-    return err(
+    return cmdErr(
       `Cannot complete tasks — spec is in '${state.phase}' phase. Approve tasks first.`,
+      "INVALID_PHASE",
     );
   }
 
   const tasksFile = join(specPath(projectRoot, name), "tasks.md");
-  if (!existsSync(tasksFile)) return err(`tasks.md not found.`);
+  if (!existsSync(tasksFile)) {
+    return cmdErr(`tasks.md not found.`, "FILE_NOT_FOUND");
+  }
 
-  let content = readFileSync(tasksFile, "utf-8");
+  const content = readFileSync(tasksFile, "utf-8");
   const task = findTask(content, taskId);
-  if (!task) return err(`Task '${taskId}' not found in tasks.md.`);
+  if (!task) {
+    return cmdErr(`Task '${taskId}' not found in tasks.md.`, "TASK_NOT_FOUND");
+  }
   if (task.completed) {
+    const allTasks = content
+      .split("\n")
+      .map(parseTask)
+      .filter((t): t is ParsedTask => t !== null);
+    const total = allTasks.length;
+    const completed = allTasks.filter((t) => t.completed).length;
+
     // Even if the task is already complete, check whether all top-level tasks
     // are done and the phase should transition (fixes stuck "implementation" phase)
     if (isParentTask(taskId) && state.phase === "implementation") {
-      const allTasks = content
-        .split("\n")
-        .map(parseTask)
-        .filter((t): t is ParsedTask => t !== null);
       const topLevel = allTasks.filter((t) => isParentTask(t.id));
       const allDone = topLevel.every((t) => t.completed || t.manual);
       if (allDone && topLevel.length > 0) {
         state.phase = "done";
         saveState(projectRoot, name, state);
-        return ok(
+        return cmdOk(
           `Task ${taskId} was already complete.\n\n🎉 All tasks complete — spec '${name}' moved to phase: done.`,
+          {
+            name,
+            taskId,
+            phase: state.phase,
+            completed,
+            total,
+          },
         );
       }
     }
-    return ok(`Task ${taskId} was already complete.`);
+    return cmdOk(`Task ${taskId} was already complete.`, {
+      name,
+      taskId,
+      phase: state.phase,
+      completed,
+      total,
+    });
   }
 
   if (isParentTask(taskId)) {
@@ -961,8 +1009,9 @@ export async function specTaskComplete(
     // Filter out manual tasks — they don't block parent completion
     const incomplete = children.filter((c) => !c.completed && !c.manual);
     if (incomplete.length > 0) {
-      return err(
+      return cmdErr(
         `Cannot complete parent task '${taskId}' — ${incomplete.length} child task(s) still incomplete: ${incomplete.map((c) => c.id).join(", ")}`,
+        "INCOMPLETE_CHILDREN",
       );
     }
   }
@@ -983,23 +1032,27 @@ export async function specTaskComplete(
   writeFileSync(tasksFile, lines.join("\n"));
 
   let commitInfo = "";
+  let commitResult: GitCommitResult | undefined;
   if (isParentTask(taskId) && state.autoCommit !== false) {
-    const result = gitCommit(projectRoot, name, task.description);
-    if (result.committed) {
-      commitInfo = `\nAuto-committed: ${result.sha} — "${result.message}"`;
+    commitResult = gitCommit(projectRoot, name, task.description);
+    if (commitResult.committed) {
+      commitInfo = `\nAuto-committed: ${commitResult.sha} — "${commitResult.message}"`;
     } else {
-      commitInfo = `\nNo commit created (${result.reason})`;
+      commitInfo = `\nNo commit created (${commitResult.reason})`;
     }
   }
+
+  const updatedContent = readFileSync(tasksFile, "utf-8");
+  const allTasks = updatedContent
+    .split("\n")
+    .map(parseTask)
+    .filter((t): t is ParsedTask => t !== null);
+  const total = allTasks.length;
+  const completed = allTasks.filter((t) => t.completed).length;
 
   // Check if all top-level tasks are now complete → transition to "done"
   let phaseInfo = "";
   if (isParentTask(taskId)) {
-    const updatedContent = readFileSync(tasksFile, "utf-8");
-    const allTasks = updatedContent
-      .split("\n")
-      .map(parseTask)
-      .filter((t): t is ParsedTask => t !== null);
     const topLevel = allTasks.filter((t) => isParentTask(t.id));
     const allDone = topLevel.every((t) => t.completed || t.manual);
     if (allDone && topLevel.length > 0) {
@@ -1009,31 +1062,38 @@ export async function specTaskComplete(
     }
   }
 
-  return ok(
+  return cmdOk(
     `Marked task ${taskId} complete: ${task.description}${commitInfo}${phaseInfo}`,
+    {
+      name,
+      taskId,
+      phase: state.phase,
+      completed,
+      total,
+      ...(commitResult ? { commit: commitResult } : {}),
+    },
   );
 }
 
-export const specReadSchema = {
-  name: z.string().describe("Spec name"),
-  file: z
-    .enum(["requirements", "design", "tasks"])
-    .describe("Which spec file to read"),
-};
-
 export async function specRead(
   { name, file }: { name: string; file: "requirements" | "design" | "tasks" },
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
   const state = loadState(projectRoot, name);
-  if (!state) return err(`Spec '${name}' not found.`);
+  if (!state) return cmdErr(`Spec '${name}' not found.`, "SPEC_NOT_FOUND");
 
   const filePath = join(specPath(projectRoot, name), `${file}.md`);
-  if (!existsSync(filePath))
-    return err(`${file}.md not found for spec '${name}'.`);
+  if (!existsSync(filePath)) {
+    return cmdErr(`${file}.md not found for spec '${name}'.`, "FILE_NOT_FOUND");
+  }
 
   const content = readFileSync(filePath, "utf-8");
-  return ok(`Phase: ${state.phase}\n\n--- ${file}.md ---\n${content}`);
+  return cmdOk(`Phase: ${state.phase}\n\n--- ${file}.md ---\n${content}`, {
+    name,
+    file,
+    phase: state.phase,
+    content,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,83 +1193,30 @@ If no findings across all five checks, output:
 Then proceed to show the user the requirements and ask "ready to approve?"
 `.trim();
 
-export const specAnalyzeSchema = {
-  name: z.string().describe("Spec name to analyze"),
-};
-
 export async function specAnalyze(
   { name }: { name: string },
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
   const state = loadState(projectRoot, name);
-  if (!state) return err(`Spec '${name}' not found.`);
+  if (!state) return cmdErr(`Spec '${name}' not found.`, "SPEC_NOT_FOUND");
 
   const reqFile = join(specPath(projectRoot, name), "requirements.md");
   if (!existsSync(reqFile)) {
-    return err(`requirements.md not found for spec '${name}'.`);
+    return cmdErr(
+      `requirements.md not found for spec '${name}'.`,
+      "FILE_NOT_FOUND",
+    );
   }
 
   const content = readFileSync(reqFile, "utf-8");
 
-  return ok(
+  return cmdOk(
     `--- requirements.md ---\n${content}\n\n--- Analysis Rubric ---\n${ANALYSIS_RUBRIC}`,
+    {
+      name,
+      phase: state.phase,
+      requirements: content,
+      rubric: ANALYSIS_RUBRIC,
+    },
   );
 }
-
-export function anySpecInPhase(projectRoot: string, phase: SpecPhase): boolean {
-  const root = specsRoot(projectRoot);
-  if (!existsSync(root)) return false;
-  return readdirSync(root).some((d) => {
-    const state = loadState(projectRoot, d);
-    return state?.phase === phase;
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Tool definitions
-// ---------------------------------------------------------------------------
-
-export const specTools: ToolDef[] = [
-  {
-    name: "spec_create",
-    description:
-      "Create a new feature spec with requirements/design/tasks scaffolding. Initializes in 'requirements' phase. NOTE: Calling this tool will dynamically expose the hidden `spec_analyze` tool.",
-    schema: specCreateSchema,
-    handler: specCreate as ToolDef["handler"],
-  },
-  {
-    name: "spec_status",
-    description:
-      "Get status of a spec (phase, approvals, task progress) or list all specs if no name given. NOTE: Calling this tool will dynamically expose the hidden `spec_analyze` tool if a spec is in the requirements phase.",
-    schema: specStatusSchema,
-    handler: specStatus as ToolDef["handler"],
-  },
-  {
-    name: "spec_approve",
-    description:
-      "Approve the current phase and advance to the next. Phases are gated: requirements → design → tasks → implementation. NOTE: This may hide the `spec_analyze` tool once requirements are approved.",
-    schema: specApproveSchema,
-    handler: specApprove as ToolDef["handler"],
-  },
-  {
-    name: "spec_read",
-    description:
-      "Read a spec file (requirements.md, design.md, or tasks.md). Returns the file content along with current phase.",
-    schema: specReadSchema,
-    handler: specRead as ToolDef["handler"],
-  },
-  {
-    name: "spec_task_complete",
-    description:
-      "Mark a task complete in tasks.md. Parent tasks auto-commit (and require all children done first).",
-    schema: specTaskCompleteSchema,
-    handler: specTaskComplete as ToolDef["handler"],
-  },
-  {
-    name: "spec_analyze",
-    description:
-      "Analyze requirements for ambiguity, conflicts, completeness gaps, solution leakage, and testability. Returns requirements content with an analysis rubric for the agent to follow. Use during requirements phase before approval.",
-    schema: specAnalyzeSchema,
-    handler: specAnalyze as ToolDef["handler"],
-  },
-];

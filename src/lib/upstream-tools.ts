@@ -1,5 +1,4 @@
-import { exec, execFile } from "child_process";
-import { promisify } from "util";
+import { execFile, spawn } from "child_process";
 import { createHash } from "crypto";
 import {
   existsSync,
@@ -12,18 +11,16 @@ import {
   type Dirent,
 } from "fs";
 import { join, dirname, relative, resolve, isAbsolute, sep } from "path";
-import { z } from "zod";
 import {
-  ToolDef,
-  ToolResult,
-  AppContext,
+  CommandResult,
+  GateStream,
   UpstreamConfig,
   UpstreamPolicies,
   UpstreamPathRule,
   UpstreamVerifyCommand,
   MergeState,
-  ok,
-  err,
+  cmdOk,
+  cmdErr,
 } from "../types.js";
 import {
   getSuperDevDir,
@@ -315,18 +312,21 @@ function loadConfig(projectRoot: string): UpstreamConfig | null {
 }
 
 /** Loads and validates the config, or returns the error result to hand back. */
-function requireConfig(projectRoot: string): ConfigEntry | { error: ToolResult } {
+function requireConfig(projectRoot: string): ConfigEntry | { error: CommandResult } {
   const entry = loadConfigEntry(projectRoot);
   if (!entry) {
     return {
-      error: err(
-        `No upstream config found. Call upstream_status with remote_url to configure your upstream remote, or commit a ${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE} with an "upstream" section.`,
+      error: cmdErr(
+        `No upstream config found. Run \`super-dev upstream status --remote-url <url>\` to configure your upstream remote, or commit a ${SUPER_DEV_DIR}/${SUPER_DEV_CONFIG_FILE} with an "upstream" section.`,
+        "CONFIG_NOT_FOUND",
       ),
     };
   }
   const problem = validateConfig(entry.config);
   if (problem) {
-    return { error: err(`Invalid upstream config in ${entry.source}: ${problem}`) };
+    return {
+      error: cmdErr(`Invalid upstream config in ${entry.source}: ${problem}`, "INVALID_CONFIG"),
+    };
   }
   return entry;
 }
@@ -785,7 +785,7 @@ async function handleReTimestampMigrations(
     return [];
   }
 
-  console.error(`[upstream_status] Re-timestamping incoming migrations...`);
+  console.error(`[super-dev upstream] Re-timestamping incoming migrations...`);
   const renamedLogs: string[] = [];
   let baseDate = new Date();
 
@@ -834,7 +834,7 @@ async function handleReTimestampMigrations(
 
       renamedLogs.push(`Renamed ${oldFilename} -> ${newFilename}`);
     } catch (err) {
-      console.error(`[upstream_status] Failed to re-timestamp file ${oldFilename}:`, err);
+      console.error(`[super-dev upstream] Failed to re-timestamp file ${oldFilename}:`, err);
     }
   }
 
@@ -842,63 +842,24 @@ async function handleReTimestampMigrations(
 }
 
 // ---------------------------------------------------------------------------
-// upstream_status (init / status / start_merge)
+// upstream status (init / status / --start-merge)
 // ---------------------------------------------------------------------------
 
-const upstreamStatusSchema = {
-  // Init params — only needed when setting up for the first time
-  remote_url: z
-    .string()
-    .optional()
-    .describe(
-      "Git URL of the upstream repository. Adds the git remote if missing and records remote/branch. " +
-        "Writes to the `upstream` section of .super-dev/config.json (shared, committable; other keys such as architecture, _comment, paths and verify are kept). " +
-        "If a legacy .upstream/config.json exists without an `upstream` section in .super-dev/config.json, it is updated in place. " +
-        "Existing policies/categories are only replaced when passed. " +
-        "Per-path policy belongs in the config's `paths` array; edit .super-dev/config.json to add rules.",
-    ),
-  remote: z.string().optional().describe("Git remote name (default: upstream)"),
-  branch: z
-    .string()
-    .optional()
-    .describe("Upstream branch to track (default: main)"),
-  policies: z
-    .record(z.array(z.string()))
-    .optional()
-    .describe(
-      "Legacy per-path policy map ({ always_ours, always_theirs, manual_review }: glob[]). Still honored for existing configs; " +
-        "prefer the config's `paths` array: [{ path, policy: \"ours\" | \"theirs\" | \"manual-review\", why? }].",
-    ),
-  categories: z.record(z.array(z.string())).optional(),
-  // Status params
-  verbose: z.boolean().optional(),
-  base: z
-    .string()
-    .optional()
-    .describe(
-      "Upstream commit last synced, overriding config `base` for this call. Use when upstream rewrote history and git merge-base no longer finds the previous sync.",
-    ),
-  // Merge params
-  start_merge: z
-    .boolean()
-    .optional()
-    .describe("Set to true to start a merge (on a new branch unless merge_branch is the current branch)"),
-  merge_branch: z
-    .string()
-    .optional()
-    .describe(
-      "Branch to merge on. The current branch merges in place; a missing branch is created from HEAD; an existing non-current branch is an error. Default: a new upstream-merge-<timestamp> branch.",
-    ),
-  strategy: z
-    .enum(["merge"])
-    .optional()
-    .describe("Merge strategy. Only 'merge' is supported (rebase was never implemented and was removed)."),
-};
-
-async function upstreamStatus(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+export async function upstreamStatus(
+  args: {
+    remote?: string;
+    branch?: string;
+    remote_url?: string;
+    base?: string;
+    verbose?: boolean;
+    start_merge?: boolean;
+    merge_branch?: string;
+    policies?: UpstreamPolicies;
+    categories?: Record<string, string[]>;
+  },
+  ctx: { projectRoot: string; stream?: GateStream },
+): Promise<CommandResult> {
+  const { projectRoot, stream } = ctx;
   const {
     remote_url,
     remote: remoteArg,
@@ -909,17 +870,7 @@ async function upstreamStatus(
     base: baseArg,
     start_merge,
     merge_branch,
-  } = args as {
-    remote_url?: string;
-    remote?: string;
-    branch?: string;
-    policies?: Record<string, string[]>;
-    categories?: Record<string, string[]>;
-    verbose?: boolean;
-    base?: string;
-    start_merge?: boolean;
-    merge_branch?: string;
-  };
+  } = args;
 
   if (remote_url) {
     return initUpstream(projectRoot, { remote_url, remoteArg, branchArg, policies, categories });
@@ -930,18 +881,21 @@ async function upstreamStatus(
   const { config } = entry;
 
   if (baseArg !== undefined && !isSafeRefName(baseArg)) {
-    return err(`base ${JSON.stringify(baseArg)} is not a valid commit or ref name.`);
+    return cmdErr(
+      `base ${JSON.stringify(baseArg)} is not a valid commit or ref name.`,
+      "INVALID_ARGUMENT",
+    );
   }
 
   if (start_merge) {
-    return startMerge(projectRoot, config, { baseArg, merge_branch });
+    return startMerge(projectRoot, config, { baseArg, merge_branch, stream });
   }
 
   const { remote, branch } = config;
   const upstreamRef = upstreamRefOf(config);
 
   try {
-    console.error(`[upstream_status] Fetching ${upstreamRef}...`);
+    console.error(`[super-dev upstream status] Fetching ${upstreamRef}...`);
     await git(["fetch", remote, branch], projectRoot, { timeout: 300_000 });
 
     const resolved = await resolveBase(config, projectRoot, baseArg);
@@ -959,15 +913,14 @@ async function upstreamStatus(
     output += `Commits behind: ${behind}\n`;
     output += `Commits ahead (not in upstream): ${ahead}\n`;
 
+    let commitLines: string[] = [];
     if (behind === 0) {
       output += `\n✅ You are up to date with upstream.`;
     } else {
       const commits = await git(["log", "--oneline", "-50", range], projectRoot);
+      commitLines = commits ? commits.split("\n").filter(Boolean) : [];
       output += `\n### Upstream Commits (newest first${behind > 50 ? ", first 50" : ""})\n\n`;
-      output += commits
-        .split("\n")
-        .map((l) => `  ${l}`)
-        .join("\n");
+      output += commitLines.map((l) => `  ${l}`).join("\n");
 
       if (verbose) {
         const diffStat = await git(["diff", "--stat", resolved.sha, resolved.upstreamSha], projectRoot);
@@ -983,7 +936,7 @@ async function upstreamStatus(
         output +=
           `\n\n💡 ${behind} commits behind with no recorded base. If upstream rewrote its history, ` +
           `git merge-base finds a very old commit. Set "base" in ${entry.source} to the upstream commit ` +
-          `that matches your last sync (or pass base for one call).`;
+          `that matches your last sync (or pass --base for one call).`;
       }
     }
 
@@ -995,10 +948,29 @@ async function upstreamStatus(
       output += `Conflicts: ${mergeState.conflicts.length} files\n\n`;
     }
 
-    return ok(output);
+    return cmdOk(output, {
+      mode: "status",
+      remote,
+      branch,
+      upstreamSha: resolved.upstreamSha,
+      behind,
+      ahead,
+      base: resolved.sha,
+      baseSource: resolved.source,
+      commits: commitLines,
+      activeMerge: mergeState
+        ? {
+            branch: mergeState.branch,
+            remote: mergeState.remote,
+            remoteBranch: mergeState.remoteBranch,
+            conflictCount: mergeState.conflicts.length,
+          }
+        : null,
+    });
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Failed to check upstream status: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
@@ -1009,17 +981,23 @@ async function initUpstream(
     remote_url: string;
     remoteArg?: string;
     branchArg?: string;
-    policies?: Record<string, string[]>;
+    policies?: UpstreamPolicies;
     categories?: Record<string, string[]>;
   },
-): Promise<ToolResult> {
+): Promise<CommandResult> {
   const existing = loadConfigEntry(projectRoot);
   const remote = opts.remoteArg || existing?.config.remote || DEFAULT_REMOTE;
   const branch = opts.branchArg || existing?.config.branch || DEFAULT_BRANCH;
 
-  if (!isSafeRefName(remote)) return err(`Invalid remote name: ${JSON.stringify(remote)}`);
-  if (!isSafeRefName(branch)) return err(`Invalid branch name: ${JSON.stringify(branch)}`);
-  if (opts.remote_url.startsWith("-")) return err(`Invalid remote_url: ${JSON.stringify(opts.remote_url)}`);
+  if (!isSafeRefName(remote)) {
+    return cmdErr(`Invalid remote name: ${JSON.stringify(remote)}`, "INVALID_ARGUMENT");
+  }
+  if (!isSafeRefName(branch)) {
+    return cmdErr(`Invalid branch name: ${JSON.stringify(branch)}`, "INVALID_ARGUMENT");
+  }
+  if (opts.remote_url.startsWith("-")) {
+    return cmdErr(`Invalid remote_url: ${JSON.stringify(opts.remote_url)}`, "INVALID_ARGUMENT");
+  }
 
   try {
     const current = await runGit(["remote", "get-url", remote], projectRoot);
@@ -1080,11 +1058,19 @@ async function initUpstream(
     if (hasLegacyZedUpstream) {
       output += `\n⚠️ Legacy ${relative(projectRoot, legacyZedPath)} also has an "upstream" key and is ignored because ${written} takes priority; remove it to avoid confusion.\n`;
     }
-    output += `\nNext step: Run upstream_status (without remote_url) to fetch and check upstream status.`;
-    return ok(output);
+    output += `\nNext step: Run \`super-dev upstream status\` (without --remote-url) to fetch and check upstream status.`;
+    return cmdOk(output, {
+      mode: "init",
+      remote,
+      branch,
+      remoteUrl: remoteExists ? existingUrl : opts.remote_url,
+      remoteExisted: remoteExists,
+      configPath: written,
+    });
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Failed to initialize upstream: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
@@ -1106,15 +1092,16 @@ async function rollbackMergeStart(
 async function startMerge(
   projectRoot: string,
   config: UpstreamConfig,
-  opts: { baseArg?: string; merge_branch?: string },
-): Promise<ToolResult> {
+  opts: { baseArg?: string; merge_branch?: string; stream?: GateStream },
+): Promise<CommandResult> {
   const { remote, branch } = config;
   const upstreamRef = upstreamRefOf(config);
 
   const activeState = loadMergeState(projectRoot);
   if (activeState) {
-    return err(
-      `A merge is already in progress on ${activeState.branch}. Finish it with upstream_complete or cancel it with upstream_abort.`,
+    return cmdErr(
+      `A merge is already in progress on ${activeState.branch}. Finish it with \`super-dev upstream complete\` or cancel it with \`super-dev upstream abort\`.`,
+      "MERGE_IN_PROGRESS",
     );
   }
 
@@ -1122,24 +1109,39 @@ async function startMerge(
     // Untracked files never block: the merge refuses on its own if it would overwrite one.
     const dirty = await git(["status", "--porcelain", "--untracked-files=no"], projectRoot);
     if (dirty) {
-      return err(
+      return cmdErr(
         `Working tree has uncommitted changes to tracked files. Commit or stash them first.\n\nDirty files:\n${dirty}`,
+        "DIRTY_WORKING_TREE",
       );
     }
 
-    console.error(`[upstream_status] Fetching latest from ${upstreamRef}...`);
+    console.error(`[super-dev upstream status] Fetching latest from ${upstreamRef}...`);
     await git(["fetch", remote, branch], projectRoot, { timeout: 300_000 });
 
     const resolved = await resolveBase(config, projectRoot, opts.baseArg);
     const { upstreamSha } = resolved;
 
     if (resolved.sha === upstreamSha || (await isAncestor(upstreamSha, "HEAD", projectRoot))) {
-      return ok(`✅ Already up to date with ${upstreamRef} (${short(upstreamSha)}). Nothing to merge.`);
+      return cmdOk(
+        `✅ Already up to date with ${upstreamRef} (${short(upstreamSha)}). Nothing to merge.`,
+        {
+          mode: "start_merge",
+          upToDate: true,
+          remote,
+          branch,
+          upstreamSha,
+          base: resolved.sha,
+          baseSource: resolved.source,
+        },
+      );
     }
 
     const previousBranch = await git(["branch", "--show-current"], projectRoot);
     if (!previousBranch) {
-      return err("HEAD is detached. Check out a branch before starting an upstream merge.");
+      return cmdErr(
+        "HEAD is detached. Check out a branch before starting an upstream merge.",
+        "DETACHED_HEAD",
+      );
     }
 
     let mergeBranch: string;
@@ -1147,14 +1149,18 @@ async function startMerge(
     if (opts.merge_branch) {
       const check = await runGit(["check-ref-format", "--branch", opts.merge_branch], projectRoot);
       if (check.code !== 0 || opts.merge_branch.startsWith("-")) {
-        return err(`merge_branch ${JSON.stringify(opts.merge_branch)} is not a valid branch name.`);
+        return cmdErr(
+          `merge_branch ${JSON.stringify(opts.merge_branch)} is not a valid branch name.`,
+          "INVALID_ARGUMENT",
+        );
       }
       mergeBranch = opts.merge_branch;
       if (mergeBranch === previousBranch) {
         createdBranch = false;
       } else if (await revParseCommit(`refs/heads/${mergeBranch}`, projectRoot)) {
-        return err(
+        return cmdErr(
           `Branch ${mergeBranch} already exists and is not checked out. Check it out first to merge in place, or pick a new name.`,
+          "BRANCH_EXISTS",
         );
       } else {
         createdBranch = true;
@@ -1174,34 +1180,46 @@ async function startMerge(
       // Recorded before the gates run: a gate that commits or switches
       // branches would otherwise move the commit the baseline describes.
       const headBeforeBaseline = await git(["rev-parse", "HEAD"], projectRoot);
-      console.error(`[upstream_status] Running ${baselineGates.length} baseline gate(s) on ${previousBranch}...`);
+      console.error(
+        `[super-dev upstream status] Running ${baselineGates.length} baseline gate(s) on ${previousBranch}...`,
+      );
       const baseline = await runGates({
         gates: baselineGates,
         projectRoot,
         timeout: gateTimeout(config),
         phase: "baseline",
+        stream: opts.stream,
       });
       if (!baseline.allPassed) {
-        return err(
-          `Baseline gates failed on the pre-merge commit, so the merge was not started. Nothing was changed.\n\n${baseline.output}`,
-        );
+        return {
+          ...cmdErr(
+            `Baseline gates failed on the pre-merge commit, so the merge was not started. Nothing was changed.\n\n${baseline.output}`,
+            "GATE_FAILED",
+          ),
+          data: {
+            allPassed: false,
+            gates: baseline.results,
+          },
+        };
       }
       const headAfterBaseline = (await runGit(["rev-parse", "HEAD"], projectRoot)).stdout.trim();
       const branchAfterBaseline = (await runGit(["branch", "--show-current"], projectRoot)).stdout.trim();
       if (headAfterBaseline !== headBeforeBaseline || branchAfterBaseline !== previousBranch) {
-        return err(
+        return cmdErr(
           `Baseline gates moved HEAD, so the merge was not started. ` +
             `Baseline gates must not commit or switch branches.\n\n` +
             `Before: ${previousBranch} at ${short(headBeforeBaseline)}\n` +
             `After: ${branchAfterBaseline || "(detached HEAD)"} at ${headAfterBaseline ? short(headAfterBaseline) : "(unknown)"}\n\n` +
             `Return to ${previousBranch} at ${short(headBeforeBaseline)} and try again.`,
+          "GATE_FAILED",
         );
       }
       const dirtyAfterBaseline = await git(["status", "--porcelain", "--untracked-files=no"], projectRoot);
       if (dirtyAfterBaseline) {
-        return err(
+        return cmdErr(
           `Baseline gates modified tracked files, so the merge was not started. ` +
             `Baseline gates must only write untracked or ignored files. Restore these files and try again:\n\n${dirtyAfterBaseline}`,
+          "GATE_FAILED",
         );
       }
       baselineOutput =
@@ -1209,13 +1227,13 @@ async function startMerge(
     }
 
     if (createdBranch) {
-      console.error(`[upstream_status] Creating merge branch ${mergeBranch}...`);
+      console.error(`[super-dev upstream status] Creating merge branch ${mergeBranch}...`);
       await git(["checkout", "-b", mergeBranch], projectRoot);
     }
 
     const explicitBase = resolved.source !== "merge-base";
     console.error(
-      `[upstream_status] Merging ${upstreamRef} (${short(upstreamSha)}) with base ${short(resolved.sha)}...`,
+      `[super-dev upstream status] Merging ${upstreamRef} (${short(upstreamSha)}) with base ${short(resolved.sha)}...`,
     );
 
     let mergeResult: GitResult;
@@ -1242,9 +1260,10 @@ async function startMerge(
         : mergeResult.code !== 0 && conflicts.length === 0;
     if (mergeFailed) {
       await rollbackMergeStart(projectRoot, previousBranch, mergeBranch, createdBranch);
-      return err(
+      return cmdErr(
         `Merge could not start (exit ${mergeResult.code}). Repository was restored to ${previousBranch}.\n\n` +
           (mergeResult.stderr || mergeResult.stdout).trim(),
+        "GIT_ERROR",
       );
     }
 
@@ -1260,8 +1279,9 @@ async function startMerge(
         // Without MERGE_HEAD, `git merge --abort` would refuse to clear the
         // conflict stages merge-recursive left, so undo the start now.
         await rollbackMergeStart(projectRoot, previousBranch, mergeBranch, createdBranch);
-        return err(
+        return cmdErr(
           `Could not record the merge in progress (${e instanceof Error ? e.message : String(e)}). Repository was restored to ${previousBranch}.`,
+          "GIT_ERROR",
         );
       }
     }
@@ -1271,7 +1291,7 @@ async function startMerge(
     try {
       reTimestampLogs = await handleReTimestampMigrations(projectRoot, config);
     } catch (e) {
-      console.error("[upstream_status] Failed to re-timestamp migrations:", e);
+      console.error("[super-dev upstream status] Failed to re-timestamp migrations:", e);
     }
 
     const finalConflicts = await listConflicts(projectRoot);
@@ -1334,40 +1354,56 @@ async function startMerge(
         if (policy) output += ` (policy: ${policy})`;
         output += `\n`;
       }
-      output += `\n\nUse upstream_categorize_changes for a full breakdown.`;
+      output += `\n\nUse \`super-dev upstream categorize\` for a full breakdown.`;
     } else {
       output += `\n✅ No conflicts.`;
     }
     if (policyFiles.length > 0) {
-      output += `\nRun upstream_resolve_batch with strategy ours and theirs to apply path policies to every changed file, including ones that did not conflict.`;
+      output += `\nRun \`super-dev upstream resolve-batch --strategy ours\` and \`--strategy theirs\` to apply path policies to every changed file, including ones that did not conflict.`;
     }
-    output += `\nThen run upstream_verify and upstream_complete.`;
+    output += `\nThen run \`super-dev upstream verify\` and \`super-dev upstream complete\`.`;
 
-    return ok(output);
+    return cmdOk(output, {
+      mode: "start_merge",
+      upToDate: false,
+      branch: mergeBranch,
+      createdBranch,
+      previousBranch,
+      remote,
+      remoteBranch: branch,
+      upstreamSha,
+      base: resolved.sha,
+      baseSource: resolved.source,
+      totalFiles: allChangedFiles.length,
+      conflicts: finalConflicts,
+      conflictCount: finalConflicts.length,
+      policyFilesCount: policyFiles.length,
+      reTimestampedMigrations: reTimestampLogs,
+    });
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Failed to start merge: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
 
 // ---------------------------------------------------------------------------
-// upstream_categorize_changes
+// upstream categorize
 // ---------------------------------------------------------------------------
 
-const upstreamCategorizeChangesSchema = {
-  include_diff_stats: z.boolean().optional().default(false),
-};
-
-async function upstreamCategorizeChanges(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { include_diff_stats } = args as { include_diff_stats?: boolean };
+export async function upstreamCategorize(
+  args: { include_diff_stats?: boolean },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
+  const { include_diff_stats = false } = args;
 
   const state = loadMergeState(projectRoot);
   if (!state) {
-    return err("No active merge. Call upstream_status with start_merge first.");
+    return cmdErr(
+      "No active merge. Run `super-dev upstream status --start-merge` first.",
+      "NO_MERGE_IN_PROGRESS",
+    );
   }
 
   const entry = requireConfig(projectRoot);
@@ -1398,7 +1434,7 @@ async function upstreamCategorizeChanges(
         }
       }
     } catch (e) {
-      console.error(`[upstream_categorize_changes] Warning: Could not get diff stats: ${e}`);
+      console.error(`[super-dev upstream categorize] Warning: Could not get diff stats: ${e}`);
     }
   }
 
@@ -1466,7 +1502,30 @@ async function upstreamCategorizeChanges(
     output += renderTable(uncategorized);
   }
 
-  return ok(output);
+  const serializeEntry = (e: ChangeEntry) => ({
+    file: e.file,
+    policy: e.match?.policy ?? null,
+    pattern: e.match?.pattern ?? null,
+    why: e.match?.why ?? null,
+    conflicted: e.isConflicted,
+    ...(include_diff_stats ? { diffStat: e.diffStat } : {}),
+  });
+
+  const categoriesData: Record<string, ReturnType<typeof serializeEntry>[]> = {};
+  for (const [category, files] of Object.entries(grouped)) {
+    categoriesData[category] = files.map(serializeEntry);
+  }
+  if (uncategorized.length > 0) {
+    categoriesData.uncategorized = uncategorized.map(serializeEntry);
+  }
+
+  return cmdOk(output, {
+    totalFiles: allChangedFiles.length,
+    conflictCount: conflicts.length,
+    autoResolvable,
+    needManual,
+    categories: categoriesData,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1502,45 +1561,26 @@ function isInsideRoot(projectRoot: string, file: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-const upstreamResolveFileSchema = {
-  file: z.string().describe("Path to the file, relative to the project root"),
-  strategy: z
-    .enum(["ours", "theirs", "manual"])
-    .describe(
-      "ours = the version on HEAD, theirs = the upstream version (a file missing on that side is removed), manual = your content",
-    ),
-  manual_content: z
-    .string()
-    .optional()
-    .describe("Content to write if strategy is 'manual'. If omitted, you must use 'edits' or have already manually modified the file."),
-  edits: z
-    .array(
-      z.object({
-        old_text: z.string().describe("Exact text to find"),
-        new_text: z.string().describe("Text to replace it with"),
-      })
-    )
-    .optional()
-    .describe("List of find-and-replace edits to apply if strategy is 'manual'"),
-};
-
-async function upstreamResolveFile(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { file, strategy, manual_content, edits } = args as {
+export async function upstreamResolve(
+  args: {
     file: string;
     strategy: "ours" | "theirs" | "manual";
     manual_content?: string;
     edits?: Array<{ old_text: string; new_text: string }>;
-  };
+  },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
+  const { file, strategy, manual_content, edits } = args;
 
   const state = loadMergeState(projectRoot);
   if (!state) {
-    return err("No active merge. Call upstream_status with start_merge first.");
+    return cmdErr(
+      "No active merge. Run `super-dev upstream status --start-merge` first.",
+      "NO_MERGE_IN_PROGRESS",
+    );
   }
   if (!isInsideRoot(projectRoot, file)) {
-    return err(`File ${file} is outside the project root.`);
+    return cmdErr(`File ${file} is outside the project root.`, "INVALID_ARGUMENT");
   }
 
   try {
@@ -1555,12 +1595,12 @@ async function upstreamResolveFile(
         writeFileSync(filePath, manual_content);
       } else if (edits && edits.length > 0) {
         if (!existsSync(filePath)) {
-          return err(`File ${file} does not exist to apply edits to.`);
+          return cmdErr(`File ${file} does not exist to apply edits to.`, "FILE_NOT_FOUND");
         }
         let content = readFileSync(filePath, "utf-8");
         for (const edit of edits) {
           if (!content.includes(edit.old_text)) {
-            return err(`Could not find old_text in ${file}:\n${edit.old_text}`);
+            return cmdErr(`Could not find old_text in ${file}:\n${edit.old_text}`, "EDIT_NOT_FOUND");
           }
           content = content.replace(edit.old_text, edit.new_text);
         }
@@ -1575,71 +1615,78 @@ async function upstreamResolveFile(
     saveMergeState(projectRoot, state);
 
     const remaining = state.conflicts.filter((f) => !state.resolved[f]).length;
-    return ok(
+    return cmdOk(
       `✅ Resolved: ${file} (strategy: ${strategy}, ${action})\n\nRemaining unresolved conflicts: ${remaining}`,
+      {
+        file,
+        strategy,
+        action,
+        remainingConflicts: remaining,
+      },
     );
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Failed to resolve ${file}: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
 
-const upstreamResolveBatchSchema = {
-  strategy: z
-    .enum(["ours", "theirs"])
-    .describe("ours = HEAD version, theirs = upstream version; files missing on that side are removed"),
-  files: z
-    .array(z.string())
-    .optional()
-    .describe(
-      "Specific files. If omitted (and no category), applies to every changed file, conflicted or not, whose path policy matches the strategy.",
-    ),
-  category: z
-    .string()
-    .optional()
-    .describe("Resolve every unresolved conflict in this category. Files that merged cleanly are left alone; name them in `files` to override them."),
-};
-
-async function upstreamResolveBatch(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { strategy, files, category } = args as {
+export async function upstreamResolveBatch(
+  args: {
     strategy: "ours" | "theirs";
-    files?: string[];
     category?: string;
-  };
+    files?: string[];
+  },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
+  const { strategy, files, category } = args;
 
   const state = loadMergeState(projectRoot);
   if (!state) {
-    return err("No active merge. Call upstream_status with start_merge first.");
+    return cmdErr(
+      "No active merge. Run `super-dev upstream status --start-merge` first.",
+      "NO_MERGE_IN_PROGRESS",
+    );
   }
 
   const entry = requireConfig(projectRoot);
   if ("error" in entry) return entry.error;
   const { config } = entry;
 
+  let mode: "files" | "category" | "policy";
   let targetFiles: string[];
   if (files && files.length > 0) {
+    mode = "files";
     targetFiles = files;
   } else if (category) {
+    mode = "category";
     // Conflicts only: a category is broad (e.g. every package.json), so taking
     // one side for it must not overwrite files that already merged cleanly.
     targetFiles = state.conflicts.filter(
       (f) => categorizeFile(f, config.categories) === category && !state.resolved[f],
     );
   } else {
+    mode = "policy";
     targetFiles = state.allChangedFiles.filter(
       (f) => getPolicyForFile(f, config) === strategy && !state.resolved[f],
     );
   }
 
   if (targetFiles.length === 0) {
-    return ok("No files matched the criteria for batch resolution.");
+    const remaining = state.conflicts.filter((f) => !state.resolved[f]).length;
+    return cmdOk("No files matched the criteria for batch resolution.", {
+      strategy,
+      mode,
+      resolvedCount: 0,
+      files: [],
+      errors: [],
+      remainingConflicts: remaining,
+    });
   }
 
   const applied: string[] = [];
+  const appliedFiles: string[] = [];
   const errors: string[] = [];
 
   for (const file of targetFiles) {
@@ -1651,6 +1698,7 @@ async function upstreamResolveBatch(
       const action = await applySide(file, strategy, state, projectRoot);
       state.resolved[file] = true as const;
       applied.push(`${file} (${action})`);
+      appliedFiles.push(file);
     } catch (e: unknown) {
       errors.push(`${file}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1678,26 +1726,26 @@ async function upstreamResolveBatch(
     }
   }
 
-  return ok(output);
+  return cmdOk(output, {
+    strategy,
+    mode,
+    resolvedCount: applied.length,
+    files: appliedFiles,
+    errors,
+    remainingConflicts: remaining,
+  });
 }
 
 // ---------------------------------------------------------------------------
-// upstream_diff_file
+// upstream diff
 // ---------------------------------------------------------------------------
 
-const upstreamDiffFileSchema = {
-  file: z.string(),
-  context_lines: z.number().int().min(0).optional().default(5),
-};
-
-async function upstreamDiffFile(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { file, context_lines } = args as {
-    file: string;
-    context_lines?: number;
-  };
+export async function upstreamDiff(
+  args: { file: string; context_lines?: number },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
+  const { file, context_lines } = args;
+  const contextLines = Math.max(0, Math.floor(context_lines ?? 5));
 
   const state = loadMergeState(projectRoot);
   const entry = requireConfig(projectRoot);
@@ -1719,40 +1767,61 @@ async function upstreamDiffFile(
         upstream = resolved.upstreamSha;
       }
       diff = await git(
-        ["diff", `-U${context_lines ?? 5}`, base, upstream, "--", file],
+        ["diff", `-U${contextLines}`, base, upstream, "--", file],
         projectRoot,
       );
     }
 
     if (!diff) {
-      return ok(`No differences found for ${file}`);
+      return cmdOk(`No differences found for ${file}`, {
+        file,
+        conflicted: isConflicted,
+        diff: "",
+        truncated: false,
+      });
     }
 
     const lines = diff.split("\n");
+    let truncated = false;
     if (lines.length > 500) {
+      truncated = true;
       diff =
         lines.slice(0, 500).join("\n") +
         `\n\n... (truncated, ${lines.length - 500} more lines)`;
     }
 
-    return ok(
+    return cmdOk(
       `## Diff: ${file}${isConflicted ? " (CONFLICTED)" : " (upstream changes since base)"}\n\n\`\`\`diff\n${diff}\n\`\`\``,
+      {
+        file,
+        conflicted: isConflicted,
+        diff,
+        truncated,
+      },
     );
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Failed to get diff for ${file}: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
 
 // ---------------------------------------------------------------------------
-// upstream_verify
+// upstream verify
 // ---------------------------------------------------------------------------
 
 interface VerifyGate {
   command: string;
   expect_empty?: boolean;
   expect_output?: string;
+}
+
+interface GateRunResult {
+  command: string;
+  passed: boolean;
+  failure?: string;
+  durationMs: number;
 }
 
 function toVerifyGates(entries: UpstreamVerifyCommand[] | undefined): VerifyGate[] | null {
@@ -1785,8 +1854,6 @@ function tailLines(text: string, max: number): string {
     : text;
 }
 
-const execAsync = promisify(exec);
-
 type GatePhase = "baseline" | "verify";
 
 /**
@@ -1798,63 +1865,156 @@ async function runGates(opts: {
   projectRoot: string;
   timeout: number;
   phase: GatePhase;
-}): Promise<{ output: string; allPassed: boolean }> {
-  const { gates, projectRoot, timeout, phase } = opts;
+  stream?: GateStream;
+}): Promise<{ output: string; allPassed: boolean; results: GateRunResult[] }> {
+  const { gates, projectRoot, timeout, phase, stream } = opts;
   const env = { ...process.env, SUPER_DEV_UPSTREAM_PHASE: phase };
   let output = "";
   let allPassed = true;
+  const results: GateRunResult[] = [];
 
   for (const gate of gates) {
     output += `### \`${gate.command}\`\n\n`;
-    let stdout = "";
-    let stderr = "";
-    let failure: string | null = null;
-    try {
+    if (stream) {
+      stream.stderr.write(`\n▶ [${phase}] ${gate.command}\n`);
+    }
+
+    const startMs = Date.now();
+    const run = await new Promise<{
+      stdout: string;
+      stderr: string;
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      timedOut: boolean;
+      spawnError?: Error;
+    }>((resolveRun) => {
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let timedOut = false;
+      let settled = false;
+      let killTimer: NodeJS.Timeout | undefined;
+
       // Commands are shell strings by design: they come from the caller or the project's committed config.
-      const result = await execAsync(gate.command, {
+      const child = spawn(gate.command, {
         cwd: projectRoot,
         env,
-        maxBuffer: GIT_MAX_BUFFER,
-        timeout,
+        shell: true,
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      stdout = String(result.stdout);
-      stderr = String(result.stderr);
-      if (gate.expect_empty && stdout.trim()) {
-        failure = "expected empty output";
-      } else if (gate.expect_output && !`${stdout}\n${stderr}`.includes(gate.expect_output)) {
-        failure = `expected output to contain ${JSON.stringify(gate.expect_output)}`;
-      }
-    } catch (e: unknown) {
-      const execErr = e as {
-        stderr?: string | Buffer;
-        stdout?: string | Buffer;
-        code?: number | string;
-        killed?: boolean;
-        signal?: string;
+
+      const finish = (res: {
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        spawnError?: Error;
+      }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+        resolveRun({
+          stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf-8"),
+          code: res.code,
+          signal: res.signal,
+          timedOut,
+          spawnError: res.spawnError,
+        });
       };
-      stdout = String(execErr.stdout || "");
-      stderr = String(execErr.stderr || "");
-      failure = execErr.killed
-        ? `timed out after ${timeout}ms`
-        : `exit code: ${execErr.code ?? execErr.signal ?? "unknown"}`;
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Process may have already exited
+        }
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Process may have already exited
+          }
+        }, 2000);
+        killTimer.unref();
+      }, timeout);
+
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (stream) {
+          stream.stdout.write(buf);
+        }
+        if (stdoutBytes < GIT_MAX_BUFFER) {
+          const remaining = GIT_MAX_BUFFER - stdoutBytes;
+          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+          stdoutChunks.push(slice);
+          stdoutBytes += slice.length;
+        }
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (stream) {
+          stream.stderr.write(buf);
+        }
+        if (stderrBytes < GIT_MAX_BUFFER) {
+          const remaining = GIT_MAX_BUFFER - stderrBytes;
+          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+          stderrChunks.push(slice);
+          stderrBytes += slice.length;
+        }
+      });
+
+      child.on("error", (spawnError) => {
+        finish({ code: null, signal: null, spawnError });
+      });
+
+      child.on("close", (code, signal) => {
+        finish({ code, signal });
+      });
+    });
+
+    const durationMs = Date.now() - startMs;
+    const { stdout, stderr } = run;
+    let failure: string | null = null;
+
+    if (run.timedOut) {
+      failure = `timed out after ${timeout}ms`;
+    } else if (run.spawnError) {
+      failure = run.spawnError.message;
+    } else if (run.code !== 0) {
+      failure = `exit code: ${run.code ?? run.signal ?? "unknown"}`;
+    } else if (gate.expect_empty && stdout.trim()) {
+      failure = "expected empty output";
+    } else if (gate.expect_output && !`${stdout}\n${stderr}`.includes(gate.expect_output)) {
+      failure = `expected output to contain ${JSON.stringify(gate.expect_output)}`;
     }
 
     if (failure) {
       allPassed = false;
-      const combined = `${stdout}\n${stderr}`.trim();
+      results.push({ command: gate.command, passed: false, failure, durationMs });
       output += `❌ FAILED (${failure})\n\n`;
-      if (combined) {
-        output += `\`\`\`\n${tailLines(combined, 200)}\n\`\`\`\n\n`;
+      if (!stream) {
+        const combined = `${stdout}\n${stderr}`.trim();
+        if (combined) {
+          output += `\`\`\`\n${tailLines(combined, 200)}\n\`\`\`\n\n`;
+        }
       }
     } else {
-      output += `✅ PASSED\n\n`;
-      if (stdout.trim()) {
-        output += `\`\`\`\n${headLines(stdout.trim(), 200)}\n\`\`\`\n\n`;
+      results.push({ command: gate.command, passed: true, durationMs });
+      if (stream) {
+        output += `✅ PASSED (${(durationMs / 1000).toFixed(1)}s)\n\n`;
+      } else {
+        output += `✅ PASSED\n\n`;
+        if (stdout.trim()) {
+          output += `\`\`\`\n${headLines(stdout.trim(), 200)}\n\`\`\`\n\n`;
+        }
       }
     }
   }
 
-  return { output, allPassed };
+  return { output, allPassed, results };
 }
 
 function gateTimeout(config: UpstreamConfig | null): number {
@@ -1879,7 +2039,7 @@ function artifactPatterns(config: UpstreamConfig | null): string[] | null {
 
 /**
  * The artifact globs the approval gate enforces: those snapshotted into merge
- * state by start_merge plus any in the live config. Removing, breaking or
+ * state by --start-merge plus any in the live config. Removing, breaking or
  * failing to parse the live config mid-merge therefore never drops the gate,
  * and a live `artifacts` value that is present but invalid is an error rather
  * than an empty gate.
@@ -1887,14 +2047,15 @@ function artifactPatterns(config: UpstreamConfig | null): string[] | null {
 function gateArtifactPatterns(
   projectRoot: string,
   state: MergeState | null,
-): { patterns: string[] } | { error: ToolResult } {
+): { patterns: string[] } | { error: CommandResult } {
   const config = loadConfig(projectRoot);
   if (config?.artifacts !== undefined) {
     const problem = validateArtifacts(config.artifacts);
     if (problem) {
       return {
-        error: err(
+        error: cmdErr(
           `Invalid upstream config: ${problem}\n\nThe diff artifact gate cannot tell which files to check, so nothing was done. Fix "artifacts" and try again.`,
+          "INVALID_CONFIG",
         ),
       };
     }
@@ -1964,7 +2125,7 @@ function hashFile(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-/** Accepts the relative path or the absolute path upstream_verify printed. */
+/** Accepts the relative path or the absolute path `super-dev upstream verify` printed. */
 function toArtifactKey(projectRoot: string, path: string): string {
   const rel = isAbsolute(path) ? relative(resolve(projectRoot), path) : path;
   return rel.split(sep).join("/").replace(/^\.\//, "");
@@ -1989,33 +2150,12 @@ function artifactStatuses(
   });
 }
 
-const upstreamVerifySchema = {
-  commands: z
-    .array(z.string())
-    .optional()
-    .describe(
-      "Shell commands to run. Defaults to config `verify`, else typecheck and lint for the detected package manager.",
-    ),
-  fix: z
-    .boolean()
-    .optional()
-    .default(false)
-    .describe("If true, append ' -- --fix' to lint commands"),
-  deps_installed: z
-    .boolean()
-    .optional()
-    .describe("Set to true if you have already run npm/pnpm install manually after dependency changes"),
-};
-
-async function upstreamVerify(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { commands, fix, deps_installed } = args as {
-    commands?: string[];
-    fix?: boolean;
-    deps_installed?: boolean;
-  };
+export async function upstreamVerify(
+  args: { commands?: string[]; fix?: boolean; deps_installed?: boolean },
+  ctx: { projectRoot: string; stream?: GateStream },
+): Promise<CommandResult> {
+  const { projectRoot, stream } = ctx;
+  const { commands, fix = false, deps_installed } = args;
 
   const state = loadMergeState(projectRoot);
   const config = loadConfig(projectRoot);
@@ -2049,9 +2189,15 @@ async function upstreamVerify(
       }
 
       output += `⚠️ **Dependency changes detected in the merge!**\n`;
-      output += `Dependencies are out of date. Do not continue until you run the \`terminal\` tool with the command \`${installCmd}\` to install them.\n`;
-      output += `Once installed, run \`upstream_verify\` again with the parameter \`deps_installed: true\` to bypass this warning and run the actual verifications.\n\n`;
-      return ok(output);
+      output += `Dependencies are out of date. Run \`${installCmd}\` to install them first.\n`;
+      output += `Once installed, run \`super-dev upstream verify --deps-installed\` to bypass this warning and run the actual verifications.\n\n`;
+      return cmdOk(output, {
+        allPassed: false,
+        depsInstallRequired: true,
+        installCommand: installCmd,
+        gates: [],
+        artifacts: [],
+      });
     }
   }
 
@@ -2059,7 +2205,7 @@ async function upstreamVerify(
   if ("error" in gatePatterns) return gatePatterns.error;
   const patterns = gatePatterns.patterns.length > 0 ? gatePatterns.patterns : null;
 
-  const result = await runGates({ gates, projectRoot, timeout, phase: "verify" });
+  const result = await runGates({ gates, projectRoot, timeout, phase: "verify", stream });
   output += result.output;
   allPassed = result.allPassed;
   const artifacts = patterns ? artifactStatuses(projectRoot, patterns, state?.approvedArtifacts) : [];
@@ -2083,54 +2229,41 @@ async function upstreamVerify(
     output +=
       `${allPassed ? "⚠️ Gates passed, but" : "❌ Some checks failed, and"} ${unapproved.length} visual difference(s) are regressions until the user approves them. ` +
       `Show every listed artifact to the user and ask them to approve each one. ` +
-      `upstream_complete refuses to commit until each is passed in \`approve_artifacts\` after the user approved it.`;
+      `\`super-dev upstream complete\` refuses to commit until each is passed via \`--approve-artifact\` after the user approved it.`;
   } else {
     output += allPassed ? "✅ All checks passed!" : "❌ Some checks failed.";
   }
 
-  return ok(output);
+  const data = {
+    allPassed,
+    gates: result.results,
+    artifacts,
+  };
+
+  if (!allPassed) {
+    return {
+      ...cmdErr(output, "GATE_FAILED"),
+      data,
+    };
+  }
+
+  return cmdOk(output, data);
 }
 
 // ---------------------------------------------------------------------------
-// upstream_complete / upstream_abort
+// upstream complete / upstream abort
 // ---------------------------------------------------------------------------
-
-const upstreamCompleteSchema = {
-  message: z
-    .string()
-    .optional()
-    .describe(
-      "Commit message. Defaults to 'chore: merge upstream {remote}/{branch}'",
-    ),
-  merge_to: z
-    .string()
-    .optional()
-    .describe(
-      "Optional branch to merge the result into afterwards. Without it, the merge is committed on the merge branch and nothing else changes.",
-    ),
-  cleanup: z
-    .boolean()
-    .optional()
-    .default(true)
-    .describe("With merge_to: delete the merge branch afterwards, if the tool created it"),
-  approve_artifacts: z
-    .array(z.string())
-    .optional()
-    .describe(
-      "Diff artifact paths (as listed by upstream_verify) that the user has explicitly approved after seeing them. Never approve on the user's behalf.",
-    ),
-};
 
 /**
  * Records the user's approvals, then returns the error to hand back while any
  * current diff artifact lacks an approval matching its content, or else the
- * approved artifacts. Artifacts are scanned now, not taken from upstream_verify.
+ * approved artifacts. Artifacts are scanned now, not taken from `super-dev upstream verify`.
  */
 function checkArtifactApprovals(
   projectRoot: string,
   state: MergeState,
   approve: string[] | undefined,
-): { error: ToolResult } | { approved: ArtifactStatus[] } {
+): { error: CommandResult } | { approved: ArtifactStatus[] } {
   const gatePatterns = gateArtifactPatterns(projectRoot, state);
   if ("error" in gatePatterns) return gatePatterns;
   const { patterns } = gatePatterns;
@@ -2142,10 +2275,11 @@ function checkArtifactApprovals(
   const unknown = requested.filter((r) => !byPath.has(r.key));
   if (unknown.length > 0) {
     return {
-      error: err(
-        `Nothing was committed. These approve_artifacts entries are not current diff artifacts:\n\n` +
+      error: cmdErr(
+        `Nothing was committed. These --approve-artifact entries are not current diff artifacts:\n\n` +
           unknown.map((r) => `  - ${r.given}`).join("\n") +
-          `\n\nRun upstream_verify to list the current artifacts.`,
+          `\n\nRun \`super-dev upstream verify\` to list the current artifacts.`,
+        "INVALID_ARGUMENT",
       ),
     };
   }
@@ -2165,43 +2299,51 @@ function checkArtifactApprovals(
   const unapproved = current.filter((a) => !a.approved);
   if (unapproved.length > 0) {
     return {
-      error: err(
+      error: cmdErr(
         `Nothing was committed. ${unapproved.length} visual difference(s) are regressions until the user approves them:\n\n` +
           unapproved.map((a) => `  - ${a.absolutePath}`).join("\n") +
-          `\n\nShow each one to the user and ask for approval. Pass only the ones the user explicitly approved in approve_artifacts. ` +
+          `\n\nShow each one to the user and ask for approval. Pass only the ones the user explicitly approved via \`--approve-artifact\`. ` +
           `An artifact whose content changed since it was approved needs approving again.`,
+        "UNAPPROVED_ARTIFACTS",
       ),
     };
   }
   return { approved: current };
 }
 
-async function upstreamComplete(
-  args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
-  const { message, merge_to, cleanup, approve_artifacts } = args as {
+export async function upstreamComplete(
+  args: {
     message?: string;
     merge_to?: string;
     cleanup?: boolean;
     approve_artifacts?: string[];
-  };
+  },
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
+  const { message, merge_to, cleanup = true, approve_artifacts } = args;
 
   const state = loadMergeState(projectRoot);
   if (!state) {
-    return err("No active merge. Call upstream_status with start_merge first.");
+    return cmdErr(
+      "No active merge. Run `super-dev upstream status --start-merge` first.",
+      "NO_MERGE_IN_PROGRESS",
+    );
   }
   if (merge_to !== undefined && !isSafeRefName(merge_to)) {
-    return err(`merge_to ${JSON.stringify(merge_to)} is not a valid branch name.`);
+    return cmdErr(
+      `--merge-to ${JSON.stringify(merge_to)} is not a valid branch name.`,
+      "INVALID_ARGUMENT",
+    );
   }
 
   try {
     const unresolvedConflicts = await listConflicts(projectRoot);
     if (unresolvedConflicts.length > 0) {
-      return err(
+      return cmdErr(
         `Cannot complete merge — ${unresolvedConflicts.length} unresolved conflict(s):\n\n` +
           unresolvedConflicts.map((f) => `  - ${f}`).join("\n") +
-          `\n\nResolve all conflicts first with upstream_resolve_file or upstream_resolve_batch.`,
+          `\n\nResolve all conflicts first with \`super-dev upstream resolve\` or \`super-dev upstream resolve-batch\`.`,
+        "UNRESOLVED_CONFLICTS",
       );
     }
 
@@ -2220,8 +2362,9 @@ async function upstreamComplete(
       const out = `${commit.stdout}\n${commit.stderr}`.trim();
       const alreadyCommitted = !mergeHeadExists && /nothing (added )?to commit/.test(out);
       if (!alreadyCommitted) {
-        return err(
-          `git commit failed; the merge is still in progress. Fix the problem and run upstream_complete again.\n\n${out}`,
+        return cmdErr(
+          `git commit failed; the merge is still in progress. Fix the problem and run \`super-dev upstream complete\` again.\n\n${out}`,
+          "GIT_ERROR",
         );
       }
     }
@@ -2234,11 +2377,12 @@ async function upstreamComplete(
       const headIsThisMerge =
         parents.length > 1 && (state.upstreamSha === undefined || parents[1] === state.upstreamSha);
       if (!headIsThisMerge) {
-        return err(
+        return cmdErr(
           `No merge is in progress in git and HEAD (${short(sha)}) is not a merge of ` +
             `${state.upstreamSha ? short(state.upstreamSha) : `${state.remote}/${state.remoteBranch}`}. ` +
             `The merge was probably aborted or reset outside the tool. Nothing was committed. ` +
-            `Run upstream_abort to clear the tool state, then start the merge again.`,
+            `Run \`super-dev upstream abort\` to clear the tool state, then start the merge again.`,
+          "GIT_ERROR",
         );
       }
     }
@@ -2260,7 +2404,16 @@ async function upstreamComplete(
 
     if (!merge_to) {
       output += `\nCommitted on ${mergeBranch}. No other branch was touched; open a PR or merge it yourself.`;
-      return ok(output);
+      return cmdOk(output, {
+        branch: mergeBranch,
+        commitSha: sha,
+        parents,
+        message: commitMsg,
+        filesChanged: state.allChangedFiles.length,
+        approvedArtifacts: approvals.approved.map((a) => a.path),
+        mergedTo: null,
+        cleanedUp: false,
+      });
     }
 
     await git(["checkout", merge_to], projectRoot);
@@ -2269,33 +2422,47 @@ async function upstreamComplete(
     if (ff.code !== 0) {
       const merged = await runGit(["merge", "--no-edit", mergeBranch], projectRoot);
       if (merged.code !== 0) {
-        return err(
+        return cmdErr(
           `Merge commit ${short(sha)} is on ${mergeBranch}, but merging it into ${merge_to} failed:\n\n${(merged.stderr || merged.stdout).trim()}`,
+          "GIT_ERROR",
         );
       }
       mergeMethod = "merge commit";
     }
     output += `Merged into: ${merge_to} (${mergeMethod})\n`;
 
+    let cleanedUp = false;
     if (cleanup && state.createdBranch !== false && mergeBranch !== merge_to) {
       const deleted = await runGit(["branch", "-d", mergeBranch], projectRoot);
-      if (deleted.code === 0) output += `Branch ${mergeBranch} deleted.\n`;
+      if (deleted.code === 0) {
+        cleanedUp = true;
+        output += `Branch ${mergeBranch} deleted.\n`;
+      }
     }
 
-    return ok(output);
+    return cmdOk(output, {
+      branch: mergeBranch,
+      commitSha: sha,
+      parents,
+      message: commitMsg,
+      filesChanged: state.allChangedFiles.length,
+      approvedArtifacts: approvals.approved.map((a) => a.path),
+      mergedTo: merge_to,
+      mergeMethod,
+      cleanedUp,
+    });
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Failed to complete merge: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
 
-const upstreamAbortSchema = {};
-
-async function upstreamAbort(
+export async function upstreamAbort(
   _args: Record<string, unknown>,
-  { projectRoot }: AppContext,
-): Promise<ToolResult> {
+  { projectRoot }: { projectRoot: string },
+): Promise<CommandResult> {
   const state = loadMergeState(projectRoot);
 
   try {
@@ -2311,6 +2478,7 @@ async function upstreamAbort(
       output = `No merge in progress in git (${aborted.stderr.trim() || "merge --abort failed"}). Cleaned up tool state.\n`;
     }
 
+    let deletedBranch: string | null = null;
     if (state) {
       const createdBranch = state.createdBranch !== false;
       const current = (await runGit(["branch", "--show-current"], projectRoot)).stdout.trim();
@@ -2320,78 +2488,27 @@ async function upstreamAbort(
       output += `Returned to branch: ${state.previousBranch}\n`;
       if (createdBranch && state.branch && state.branch !== state.previousBranch) {
         const deleted = await runGit(["branch", "-D", state.branch], projectRoot);
-        if (deleted.code === 0) output += `Deleted branch: ${state.branch}\n`;
+        if (deleted.code === 0) {
+          deletedBranch = state.branch;
+          output += `Deleted branch: ${state.branch}\n`;
+        }
       }
     } else {
       output += "State cleaned up.";
     }
 
     removeMergeState(projectRoot);
-    return ok(output);
+    return cmdOk(output, {
+      previousBranch: state?.previousBranch ?? null,
+      deletedBranch,
+    });
   } catch (e: unknown) {
-    return err(
+    return cmdErr(
       `Error during abort: ${e instanceof Error ? e.message : String(e)}`,
+      "GIT_ERROR",
     );
   }
 }
-
-export const upstreamTools: ToolDef[] = [
-  {
-    name: "upstream_status",
-    description:
-      "Check how many commits behind upstream you are since the last sync (git merge-base, or the recorded `base` when upstream rewrote history), and list pending upstream commits. Pass remote_url to initialize config. Pass start_merge to begin a merge; it first runs the config `baseline` gates on the pre-merge commit and starts nothing if they fail.",
-    schema: upstreamStatusSchema,
-    handler: upstreamStatus,
-  },
-  {
-    name: "upstream_categorize_changes",
-    description:
-      "Show all changed files grouped by category with conflict status, applicable path policies and their reasons.",
-    schema: upstreamCategorizeChangesSchema,
-    handler: upstreamCategorizeChanges,
-  },
-  {
-    name: "upstream_resolve_file",
-    description:
-      "Resolve a single file using ours (HEAD version) / theirs (upstream version) / manual strategy.",
-    schema: upstreamResolveFileSchema,
-    handler: upstreamResolveFile,
-  },
-  {
-    name: "upstream_resolve_batch",
-    description:
-      "Apply ours/theirs to many files at once by path policy, category, or explicit list. Path-policy mode covers non-conflicted files too, so upstream-added files under an `ours` path are removed; category mode touches only conflicts.",
-    schema: upstreamResolveBatchSchema,
-    handler: upstreamResolveBatch,
-  },
-  {
-    name: "upstream_diff_file",
-    description: "Show conflict markers for a conflicted file, or upstream's changes to a file since the merge base.",
-    schema: upstreamDiffFileSchema,
-    handler: upstreamDiffFile,
-  },
-  {
-    name: "upstream_verify",
-    description:
-      "Run verification gates (config `verify`, or typecheck and lint) to validate the merge result, then list the diff artifacts matching config `artifacts` with their approval status.",
-    schema: upstreamVerifySchema,
-    handler: upstreamVerify,
-  },
-  {
-    name: "upstream_complete",
-    description:
-      "Commit the merge (tracked files only) on the merge branch. Refuses while any diff artifact matching config `artifacts` lacks the user's approval (approve_artifacts). Only merges into another branch when merge_to is passed.",
-    schema: upstreamCompleteSchema,
-    handler: upstreamComplete,
-  },
-  {
-    name: "upstream_abort",
-    description:
-      "Abort the in-progress merge; if the tool created the merge branch, return to the previous branch and delete it.",
-    schema: upstreamAbortSchema,
-    handler: upstreamAbort,
-  },
-];
 
 export {
   matchesGlob,

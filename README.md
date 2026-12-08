@@ -1,56 +1,139 @@
-<p align="center">
-  <img src=".github/logo.png" alt="Super Dev" width="500">
-</p>
-<p align="center">
-  Give your dev workflow super powers.
-</p>
+# Super Dev
 
-Super Dev is an [MCP server](https://modelcontextprotocol.io/) for **Zed** that adds structured planning, deep code review, and design workflows on top of your AI coding agent.
+Give your AI coding workflow super powers.
 
-🔨 **Spec-driven development**: go from idea to implementation with structured requirements → design → tasks phases
-
-🔍 **Code review**: adversarial dual-track review with architecture audit and security/logic hunt (Zed skills)
-
-🐛 **Bug hunting**: multi-stage vulnerability discovery with parallel hunters and adversarial validation (Zed skills)
-
-🎨 **Living design system**: auto-building, bottom-up design system that captures rules and Good vs Bad / Anti-Pattern pairs as you build UI (Zed skill)
-
-📊 **Architecture viewer & canvas discussion**: interactive multi-diagram canvas with pan/zoom, live reload, side-by-side node inspector, bidirectional canvas commenting, and ADR history (`/arch`)
-
-✅ **Task tracking**: lightweight todo lists for ad-hoc multi-step work outside of specs
-
-🔄 **Self-updating**: sync skills, pull latest, and rebuild from any project with a single command
-
-🧵 **Conversation history**: search and reference past coding sessions
-
-🔊 **Voice mode**: hands-free TTS feedback with Siri neural voices (macOS)
-
-🔀 **Upstream merges**: policy-based conflict resolution for forks
+Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP server** for AI coding agents (**Claude Code**, **Codex**, **Zed**, **Kiro CLI**, and other terminal-capable agents). It adds structured planning, selective upstream merges, deep code review, bug hunting, design system capture, interactive architecture review, task tracking, conversation history search, and voice feedback on top of your agent.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+- 🔨 **Spec-driven development**: go from idea to implementation with structured requirements → design → tasks phases (`spec-plan`, `spec-execute`, `super-dev spec`)
+- 🔀 **Upstream merges**: policy-based fork synchronization with live-streaming verification gates and visual diff approval guardrails (`upstream-merge`, `super-dev upstream`)
+- 🔍 **Code review**: adversarial dual-track review with architecture audit and security/logic hunt (`code-review`)
+- 🐛 **Bug hunting**: multi-stage vulnerability discovery with parallel hunters and adversarial validation (`bug-hunt`, `bug-hunt-diff`)
+- 🎨 **Living design system**: auto-building, bottom-up design system that captures rules and Good vs. Bad / Anti-Pattern pairs as you build UI (`design-system`)
+- 🤝 **Multi-agent collaboration**: autonomous multi-turn debates between specialized sub-agents (`agent-collab`)
+- ✅ **Task tracking**: lightweight persistent todo lists for ad-hoc multi-step work outside of specs (`super-dev todo`)
+- 📊 **Architecture viewer & canvas discussion**: interactive multi-diagram canvas with pan/zoom, live reload, side-by-side node inspector, bidirectional canvas commenting, and ADR history (`arch_view`, `/arch`)
+- 🧵 **Conversation history** *(Zed on macOS)*: search and read past Zed agent sessions and active sidebar threads (`thread-history`, `super-dev thread`)
+- 🔊 **Voice mode** *(Zed on macOS)*: hands-free TTS feedback with Siri neural voices (`voice_mode`, `/toggle-voice-mode`)
+- 🔄 **Self-updating**: sync skills, pull latest, rebuild, and verify CLI symlinks in one command (`super-dev update`)
+
+> **Compatibility:** The `super-dev` CLI (`upstream`, `spec`, `todo`, `update`), 8 of the 9 Agent Skills, and the `arch_view` MCP server work with **any** coding agent or terminal workflow. Only `super-dev thread` / `thread-history` and `voice_mode` are specific to **Zed on macOS** (they read Zed's local SQLite thread store).
+
 ---
 
-## Quick Start
+## Architecture: CLI + Skills + Lean MCP
+
+Super Dev splits responsibilities into three deliberate layers:
+
+| Layer | What lives here | Why |
+|---|---|---|
+| **1. `super-dev` CLI** (`cli.sh` / `dist/cli.js`) | `upstream`, `spec`, `thread`, `todo`, `update` | **Zero MCP schema tax** for everyday workflows, **live stdout/stderr streaming** for long-running verification gates without MCP request timeouts, and **universal portability** across Zed, Claude Code, Codex, and Kiro CLI. |
+| **2. 9 Agent Skills** (`skills/` → `~/.agents/skills/`) | `upstream-merge`, `spec-plan`, `spec-execute`, `thread-history`, `agent-collab`, `bug-hunt`, `bug-hunt-diff`, `code-review`, `design-system` | Loaded on demand by any Agent Skills–compatible client only when triggered. Pure markdown instructions orchestrating either the `super-dev` CLI or native sub-agents with no MCP round-trips. |
+| **3. Lean MCP Server** (`run.sh` / `dist/index.js`) | Strictly 2 interactive tools (`arch_view`, `voice_mode`) and 2 prompts (`arch`, `toggle-voice-mode`) | Reserved exclusively for stateful, long-lived interactive sessions (ephemeral local HTTP/SSE canvas server with long-poll comments, and detached macOS TTS watcher) that genuinely benefit from MCP lifecycle and slash prompts. |
+
+---
+
+## Installation
+
+### 1. CLI & Agent Skills (Recommended)
+
+**One-line install** (clones to `~/.super-dev/src`, builds, links `~/.local/bin/super-dev`, and syncs skills):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nickjessop/super-dev/main/install.sh | bash
+```
+
+**Or from a local clone** (recommended if you plan to edit or contribute):
+
+```bash
+git clone https://github.com/nickjessop/super-dev.git
+cd super-dev
+./install.sh
+```
+
+What this does:
+- Builds TypeScript to `dist/` and sets executable bits (`npm install`).
+- Opens an **interactive skill checklist** in your terminal so you choose only the skills you want (Space to toggle, `a` for all/none, Enter to confirm). Your selection is saved in `~/.super-dev/install.json` so future `super-dev update` runs respect your choices and never re-install skills you unchecked.
+- Symlinks your selected skills into `~/.agents/skills/` (Zed, Codex, Cursor, Kiro, Cline) **and** `~/.claude/skills/` if Claude Code (`~/.claude/`) is installed.
+- Creates a Node-version-safe symlink at `~/.local/bin/super-dev -> <repo>/cli.sh` and checks your `PATH`.
+
+**Non-interactive / selective install flags** (for CI, scripts, or reconfiguring anytime):
+
+```bash
+super-dev install                                  # Interactive skill picker (TTY)
+super-dev install --all                            # Install all 9 skills without prompting
+super-dev install --skills spec-plan,code-review   # Install an exact subset
+super-dev install --no-skills                      # CLI binary only, zero skills
+super-dev install --list-skills                    # Show available skills & installed status
+```
+
+You can also pass flags directly to the one-line installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nickjessop/super-dev/main/install.sh | bash -s -- --all
+```
+
+> **Why `cli.sh` instead of a direct `node` symlink?** `cli.sh` resolves nvm/fnm/volta and common Homebrew/local bin paths before running `dist/cli.js`, so `super-dev` keeps working even if you switch Node versions or run from a GUI-launched agent with a minimal `PATH`.
+
+If `~/.local/bin` is not yet on your `PATH`, add it to `~/.zshrc` or `~/.bashrc`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Verify the install:
+
+```bash
+super-dev --help
+```
+
+#### Alternative: Standard `npm link`
+
+If you manage a single system-wide Node installation and prefer standard npm global linking:
 
 ```bash
 git clone https://github.com/nickjessop/super-dev.git
 cd super-dev
 npm install
+npm link
+super-dev install
 ```
 
-`npm install` automatically builds the project via the `prepare` script.
-
-Then install the Zed skills:
+#### Uninstall
 
 ```bash
-# From within Zed, run /super-dev-update
-# Or manually symlink skills into ~/.agents/skills/
+super-dev uninstall
 ```
 
-## Setup
+Safely removes `~/.local/bin/super-dev` and skill symlinks pointing into this repository without touching any user-authored or third-party skills.
 
-Add to your project's `.zed/settings.json`:
+---
+
+### 2. Lean MCP Server Setup (Optional — for `arch_view` & `voice_mode`)
+
+You only need the MCP server if you want the interactive **Architecture Viewer** (`arch_view` / `/arch`) or **Voice Mode** (`voice_mode` / `/toggle-voice-mode`, Zed on macOS). All CLI commands and all 9 skills work without running the MCP server.
+
+**Claude Code:**
+
+```bash
+claude mcp add super-dev -- /path/to/super-dev/run.sh
+```
+
+Or in `.mcp.json` / generic MCP clients (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "super-dev": {
+      "command": "/path/to/super-dev/run.sh",
+      "args": []
+    }
+  }
+}
+```
+
+**Zed** (`~/.config/zed/settings.json` or project `.zed/settings.json`):
 
 ```json
 {
@@ -63,207 +146,232 @@ Add to your project's `.zed/settings.json`:
 }
 ```
 
-> **Why `run.sh`?** GUI-launched editors don't inherit your shell's nvm/fnm setup. The wrapper sources your shell profile so Node resolves correctly. You can also point directly at `node /path/to/super-dev/dist/index.js` if your PATH is set up.
+> **Why `run.sh`?** GUI-launched editors don't inherit your shell's nvm/fnm/volta setup. `run.sh` bootstraps Node safely and keeps `stdout` strictly clean for MCP JSON-RPC. You can also run `node /path/to/super-dev/dist/index.js` directly if your environment `PATH` already includes Node.
 
-### Project Root Resolution
+#### Disabling MCP Feature Groups
 
-The server determines which project it's operating on (in priority order):
-
-1. `SUPER_DEV_PROJECT_ROOT` env var
-2. MCP `roots/list`: asks Zed for workspace roots
-3. `process.cwd()` fallback
-
-When multiple workspace roots are detected (e.g. multiple projects open in the same Zed window), project-scoped tools return a structured error with the detected roots and a ready-to-copy `SUPER_DEV_PROJECT_ROOT` snippet. Set the env var to resolve the ambiguity.
-
-### Disabling Features
-
-All features are enabled by default. Disable what you don't need with the `SUPER_DEV_DISABLE` env var to reduce tool clutter and context overhead:
+The lean MCP server exposes only two groups (`arch` and `voice`). Disable either one with `SUPER_DEV_DISABLE` in your MCP server `env` (for example, set `"SUPER_DEV_DISABLE": "voice"` if you aren't on Zed/macOS):
 
 ```json
 {
-  "context_servers": {
-    "super-dev": {
-      "command": "/path/to/super-dev/run.sh",
-      "env": {
-        "SUPER_DEV_DISABLE": "voice,upstream,threads"
-      }
-    }
+  "env": {
+    "SUPER_DEV_DISABLE": "voice"
   }
 }
 ```
 
-| Group | Tools | Prompts |
-|-------|-------|--------|
-| `spec` | spec_create, spec_read, spec_status, spec_approve, spec_task_complete, spec_analyze | /spec-plan, /spec-execute |
-| `update` | super_dev_update | /super-dev-update |
-| `rules` | rule:// resources | — |
-| `threads` | thread_active, thread_list, thread_read, thread_search | — |
-| `voice` | voice_mode | /toggle-voice-mode |
-| `upstream` | upstream_status + all merge tools | /upstream-merge |
-| `todo` | todo_write, todo_read, todo_clear | — |
-| `arch` | arch_view | /arch |
+| `SUPER_DEV_DISABLE` Group | Tool | Prompt |
+|---|---|---|
+| `arch` | `arch_view` | `arch` (`/arch`) |
+| `voice` | `voice_mode` | `toggle-voice-mode` (`/toggle-voice-mode`) |
 
-## Quick Reference
+#### Project Root Resolution (MCP `arch_view`)
 
-### Slash Commands
+The MCP server resolves the target project root in priority order:
 
-| Command | Purpose |
-|---------|---------|
-| `/agent-collab` | Orchestrate autonomous multi-turn debate/collaboration between sub-agents |
-| `/arch` | Launch architecture viewer and conduct interactive canvas discussion session with live speech bubbles and ADR archiving |
-| `/spec-plan` | Drive a requirements → design → tasks workflow with idea pressure-testing and web research |
-| `/spec-execute` | Orchestrate implementation using sub-agents for each task |
-| `/super-dev-update` | Sync skills, pull latest, and rebuild |
-| `/toggle-voice-mode` | Enable/disable TTS voice feedback |
-| `/upstream-merge` | Guided upstream merge workflow |
+1. `SUPER_DEV_PROJECT_ROOT` env var
+2. MCP `roots/list` from the client
+3. `process.cwd()` fallback (refusing `/` or `$HOME`)
 
-### Tools
-
-| Tool | Purpose |
-|------|--------|
-| `spec_create` | Scaffold a new spec (feature or bugfix) with requirements/design/tasks |
-| `spec_read` | Read a spec file (requirements, design, or tasks) |
-| `spec_status` | List all specs or get details on one |
-| `spec_approve` | Approve current phase and advance to the next |
-| `spec_task_complete` | Mark a task complete; parent tasks auto-commit |
-| `spec_analyze` | Analyze requirements for quality issues (ambiguity, conflicts, completeness, testability) |
-| `arch_view` | Launch interactive architecture diagram viewer in browser with multi-diagram sidebar, pan/zoom canvas, live reload, node inspector, live canvas discussion, and ADR history |
-| `thread_active` | List open/active sidebar threads across all workspaces with live status |
-| `thread_list` | List recent Zed agent conversation threads (supports `active_only`) |
-| `thread_read` | Read a thread by ID with pagination and search |
-| `thread_search` | Full-text search across conversation content |
-| `voice_mode` | Toggle TTS with macOS speech synthesis |
-| `super_dev_update` | Sync Zed skills, pull latest from git, and rebuild |
-| `upstream_status` | Check upstream status, initialize config, or start a merge |
-| `todo_write` | Create or update a todo list for ad-hoc multi-step tasks |
-| `todo_read` | Read a todo list by ID, or list all todo lists |
-| `todo_clear` | Clear todo lists by ID, completed-only, or all |
-
-Upstream merge-resolution tools (`upstream_categorize_changes`, `upstream_resolve_file`, `upstream_resolve_batch`, `upstream_diff_file`, `upstream_verify`, `upstream_complete`, `upstream_abort`) appear only during active merges.
-
-### Resources
-
-Every rule in `.rules/` is exposed as a `rule://<name>` MCP Resource. Agents also read conventions directly using standard file inspection (`AGENTS.md`, `CLAUDE.md`, `.rules/`).
+If multiple workspace roots are open in the same window, `arch_view` returns a structured error showing how to pin `SUPER_DEV_PROJECT_ROOT` in your MCP client config.
 
 ---
 
-## Features
+## Optional Global Instructions Snippet (`AGENTS.md` / `CLAUDE.md`)
+
+Skills automatically teach agents how to use `super-dev upstream`, `super-dev spec`, and `super-dev thread` when those skills trigger. For lightweight ad-hoc task lists (`super-dev todo`) — and quick thread lookups on Zed/macOS — even when a skill isn't explicitly invoked, you can drop this snippet into your personal global instructions file (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/zed/AGENTS.md`, etc.):
+
+```markdown
+## Super Dev CLI Shortcuts
+- **Ad-hoc multi-step tasks (3+ steps, no active spec):** Track progress with `super-dev todo`:
+  - `super-dev todo write --goal "<goal>" --task "<step 1>" --task "<step 2>"` (update with `--id <id>`, `--done`, `--task`)
+  - `super-dev todo read` to inspect lists, `super-dev todo clear` to remove completed lists
+- **Searching past Zed conversations (macOS/Zed only):** Use `super-dev thread` when referencing prior sessions, decisions, or open sidebar chats:
+  - `super-dev thread active` / `super-dev thread list --project <name>`
+  - `super-dev thread search "<query>" --project <name>`
+  - `super-dev thread read <threadId> --offset 0 --max-messages 20`
+```
+
+---
+
+## CLI Command Reference
+
+### Global Flags & Exit Codes
+
+```bash
+super-dev [--cwd <path>] [--json] <command> [subcommand] [options]
+```
+
+**Global flags** (accepted anywhere before `--`):
+- `--cwd <path>` — Project root directory (defaults to the current working directory)
+- `--json` — Emit structured JSON (`{ ok: true, ... }` or `{ ok: false, code, error }`) to `stdout`; routes live progress and gate output to `stderr`
+- `-h`, `--help` — Show usage help for the top-level CLI, any command group, or any subcommand
+
+**Exit codes:**
+- `0` — Success
+- `1` — Operational error (git/gate failure, missing file, validation failure, etc.)
+- `2` — Invalid arguments or usage error
+
+---
+
+### `super-dev upstream`
+
+Policy-based synchronization and conflict resolution for repositories forked from an upstream template.
+
+| Subcommand | Description |
+|---|---|
+| `status` | Check commits behind upstream, initialize config (`--remote-url`), or start a merge (`--start-merge`) |
+| `categorize` | Group changed files by category, conflict status, and path policy (`--diff-stats`) |
+| `diff <file>` | Show conflict markers or upstream diff since merge base (`--context <lines>`) |
+| `resolve <file>` | Resolve a single file with `--strategy <ours\|theirs\|manual>` (`--stdin` or `--content-file <path>`) |
+| `resolve-batch` | Apply `--strategy <ours\|theirs>` by path policy, `--category <name>`, or repeatable `--file <path>` |
+| `verify` | Run configured verification gates with live output streaming (`--command <cmd>...`, `--deps-installed`, `--fix`) and list diff artifacts |
+| `complete` | Commit tracked files on the merge branch (`--message`, `--merge-to <branch>`, `--no-cleanup`, `--approve-artifact <path>...`) |
+| `abort` | Abort the in-progress merge, restore the previous branch, and clean up merge state |
+
+```bash
+super-dev upstream status --remote-url https://github.com/org/template.git
+super-dev upstream status --verbose
+super-dev upstream status --start-merge
+super-dev upstream categorize --diff-stats
+super-dev upstream resolve-batch --strategy ours
+super-dev upstream diff src/app.ts --context 10
+super-dev upstream resolve src/app.ts --strategy manual
+super-dev upstream verify
+super-dev upstream complete --merge-to main --approve-artifact test-results/home-diff.png
+```
+
+---
+
+### `super-dev spec`
+
+Manage spec-driven development artifacts in `.specs/<name>/`.
+
+| Subcommand | Description |
+|---|---|
+| `create <name>` | Scaffold `.specs/<name>/` (`--description <text>`, `--type <feature\|bugfix>`, `--no-auto-commit`) |
+| `status [name]` | List all specs or inspect phase, approvals, and task progress for one spec |
+| `read <name> <file>` | Read `requirements`, `design`, or `tasks` |
+| `analyze <name>` | Return `requirements.md` alongside the requirements quality analysis rubric |
+| `approve <name> <phase>` | Validate format/coverage and approve `requirements`, `design`, or `tasks` |
+| `task-complete <name> <taskId>` | Mark a task complete in `tasks.md`; parent tasks auto-commit when enabled |
+
+```bash
+super-dev spec create user-auth --description "OAuth2 login flow" --type feature
+super-dev spec status user-auth
+super-dev spec read user-auth requirements
+super-dev spec analyze user-auth
+super-dev spec approve user-auth requirements
+super-dev spec task-complete user-auth 1.1
+```
+
+---
+
+### `super-dev thread`
+
+Search and inspect local Zed agent conversations and active sidebar threads (**macOS only** — reads Zed's SQLite thread and workspace databases).
+
+| Subcommand | Description |
+|---|---|
+| `list` | List recent threads (`--active-only`, `--project <filter>`, `--search <text>`, `--limit <1-100>`) |
+| `active` | List currently open/active sidebar threads (`--project <filter>`, `--search <text>`, `--limit <1-100>`) |
+| `search <query>` | Full-text search across zstd-compressed conversation messages (`--project <filter>`, `--include-subagents`, `--count <1-500>`) |
+| `read <threadId>` | Read messages or table of contents (`--offset <n>`, `--max-messages <1-50>`, `--search <text>`, `--include-tool-calls`, `--max-chars <n>`) |
+
+```bash
+super-dev thread active
+super-dev thread list --project super-dev --limit 10
+super-dev thread search "rate limit" --project super-dev --count 100
+super-dev thread read 7875b92f-b4e1-4d9c-a196-a392573bbeab --offset 0 --max-messages 15
+```
+
+---
+
+### `super-dev todo`
+
+Create, inspect, update, and clear persistent todo lists for ad-hoc multi-step work.
+
+| Subcommand | Description |
+|---|---|
+| `read [id]` | List all todo lists or inspect one list by ID |
+| `write` | Create or replace a list via `--goal <text>` + repeatable `--task` / `--done` (preserves interleaved order), or `--stdin` JSON (`--id <id>` to update) |
+| `clear` | Delete completed lists (default), a specific list (`--id <id>`), or everything (`--all`) |
+
+```bash
+super-dev todo write --goal "Ship CLI" --done "Design flags" --task "Add tests" --task "Update README"
+super-dev todo read
+super-dev todo clear --all
+```
+
+---
+
+### `super-dev install` / `uninstall` / `update`
+
+Manage CLI symlinks, selective multi-agent skill syncing (`~/.agents/skills/` and `~/.claude/skills/` when `~/.claude` exists), and self-updates.
+
+```bash
+super-dev install                                  # Interactive skill picker, link CLI, verify PATH
+super-dev install --all                            # Install all skills non-interactively
+super-dev install --skills spec-plan,code-review   # Install specific skills (prunes deselected ones)
+super-dev install --no-skills                      # CLI binary only, no skills
+super-dev install --list-skills                    # List available skills and status
+super-dev update                                   # Pull latest, rebuild, re-sync selected skills
+super-dev update --skip-pull                       # Re-sync selected skills and verify PATH only
+super-dev uninstall                                # Remove CLI and skill symlinks pointing to this repo
+```
+
+---
+
+## Agent Skills Reference
+
+All 9 skills live under `skills/` and are symlinked into `~/.agents/skills/` by `super-dev update`.
+
+| Skill | CLI / Backend | Purpose |
+|---|---|---|
+| `upstream-merge` | `super-dev upstream` | Guided 7-phase selective upstream merge with exhaustive file review and visual diff approval guardrails |
+| `spec-plan` | `super-dev spec` | Pressure-test ideas, write EARS requirements, run requirements analysis, research design, and plan wave-based tasks |
+| `spec-execute` | `super-dev spec` | Orchestrate approved spec tasks across parallel sub-agents in wave dependency order with auto-commits |
+| `thread-history` | `super-dev thread` | Search and read past Zed agent conversations and active sidebar threads |
+| `agent-collab` | Native sub-agents (+ optional `super-dev thread`) | Autonomous multi-turn collaboration/debate between two specialized sub-agents, synthesized into an ADR |
+| `code-review` | Pure instructions | Adversarial dual-track review: parallel architecture audit + diff-scoped security/logic hunt with consensus synthesis |
+| `bug-hunt` | Pure instructions | Deep 8-stage adversarial vulnerability sweep with parallel hunters and independent disprovers |
+| `bug-hunt-diff` | Pure instructions | Fast diff-scoped adversarial bug hunt on uncommitted changes or the last commit |
+| `design-system` | Pure instructions | Emergent, bottom-up design system manager in `docs/design-system/` capturing Good vs. Bad / Anti-Pattern pairs |
+
+---
+
+## Lean MCP Server Reference
+
+When configured, the MCP server (`run.sh` / `dist/index.js`) exposes strictly 2 tools and 2 prompts:
+
+| Type | Name | Group | Purpose |
+|---|---|---|---|
+| Tool | `arch_view` | `arch` | Launch interactive browser architecture viewer (`view`, `listen`, `reply`, `end`, `history`) with live reload, node inspector, canvas comments, and ADR archiving |
+| Tool | `voice_mode` | `voice` | Toggle macOS TTS speech feedback (`say` with Siri neural voices via `"system"` voice) |
+| Prompt | `arch` (`/arch`) | `arch` | Launch the architecture viewer and conduct an interactive canvas discussion session (delegated to a sub-agent to keep main thread context clean) |
+| Prompt | `toggle-voice-mode` (`/toggle-voice-mode`) | `voice` | Enable or disable macOS voice mode |
+
+---
+
+## Feature Details
 
 ### Spec-Driven Development
 
-Go from a rough idea to shipped code with structured phases and approval gates.
+Go from a rough idea to shipped code with structured phases and approval gates:
 
-1. **`/spec-plan`**: describe your feature (or bug). The agent pressure-tests the idea, does web research, and helps you think through edge cases before any code is written.
-2. **`spec_create`**: scaffolds `.specs/<name>/` in your project with `requirements.md`, `design.md`, `tasks.md`, and `state.json`. Supports two variants:
-   - **Feature** (default): functional/non-functional requirements in EARS notation
-   - **Bugfix** (`specType: "bugfix"`): Bug Condition / Preservation Checks / Fix Checks template
-3. **Requirements → Design → Tasks**: each phase must be explicitly approved before the next unlocks. Approval runs validation checks:
-   - **Format validation**: verifies required sections exist per phase and spec type
-   - **Coverage validation**: bidirectional check that every requirement criterion is cited by at least one task, and every task reference resolves to a real criterion
-   - **`spec_analyze`**: checks for ambiguity, conflicts, completeness gaps, solution leakage, and testability — surfacing findings as A/B questions you answer before approval
-4. **`/spec-execute`**: orchestrates implementation by delegating tasks to sub-agents. Tasks are organized into **waves** (dependency graph) with **tiers** (`[T1]`/`[T2]`/`[T3]`) for proportional verification effort. The main thread stays clean for coordination while sub-agents do the coding.
-5. **Auto-commit**: when a parent task is marked complete, the agent automatically commits the work with a conventional commit message. Opt out per-spec with `autoCommit: false`.
-
-Specs live in `.specs/<name>/` in the consuming project (gitignored by default).
-
-### Code Review
-
-> **Zed skill** — lives in `skills/code-review/`, auto-detected by the agent or invoked via `/code-review`. No MCP server dependency.
-
-Adversarial dual-track review that runs two independent analysis passes and synthesizes the results:
-
-- **Track A — Quality & Architecture**: senior-engineer review covering correctness, performance, error handling, naming, and maintainability. Searches the web for similar implementations and official documentation to validate patterns.
-- **Track B — Hunt & Disprove**: adversarial pass that actively tries to break the code — looking for security vulnerabilities, race conditions, edge cases, and logic flaws. Forms hypotheses and attempts to disprove them.
-- **Consensus synthesis**: merges findings from both tracks, resolves disagreements, and delivers a unified report with what's done well, what's concerning, and concrete recommendations.
-
-### Bug Hunting
-
-> **Zed skills** — `skills/bug-hunt/` and `skills/bug-hunt-diff/`, invoked via `/bug-hunt` and `/bug-hunt-diff` or auto-detected. No MCP server dependency.
-
-Two skills for proactive vulnerability discovery:
-
-**`/bug-hunt`**: deep, multi-stage sweep across the codebase. Runs 8 stages with parallel hunters, adversarial validation, and exploit chaining. Supports quick/standard/deep scan modes. Stack-agnostic.
-
-**`/bug-hunt-diff`**: lightweight, diff-scoped variant. Runs on uncommitted changes or the last commit. Use after finishing a feature for a fast security/logic pass. Also used as Track B of `/code-review`.
-
-### Living Design System
-
-> **Zed skill** — lives in `skills/design-system/`, invoked via `/design-system` or auto-detected when UI rules, sizing, or copy patterns are discussed. No MCP server dependency.
-
-An auto-building, bottom-up design system that captures concrete UI conventions, component pairing rules, and copy standards as you develop:
-
-- **Material Design 3 (M3) Hierarchy**: Organizes rules under `docs/design-system/` into `INDEX.md`, `foundations.md`, `components.md`, `patterns.md`, and `copy.md`.
-- **Good vs. Bad / Anti-Pattern Pairs**: Every documented rule pairs the mistake (what AI typically outputs) with the exact expected implementation or copy standard.
-- **Autonomous Capture**: When you correct styling, align heights (e.g. inline inputs + buttons), or adjust copy tone during chat, the agent records the rule automatically.
-- **Pre-flight & Audit**: Agents consult `INDEX.md` and category files before writing UI code, preventing drift and repetitive corrections across sessions.
-
-### Project Rules & Convention Cascade
-
-Project standards live in standard files (`AGENTS.md`, `CLAUDE.md`, `DESIGN.md`, or the `.rules/` directory). Agents discover and inspect them directly using standard file reading without requiring extra tool round-trips.
-
-Rules in `.rules/` are also exposed as `rule://<name>` MCP resources for clients that support active resource binding. Each rule can have YAML front-matter:
-
-```yaml
----
-description: TypeScript conventions and strict mode patterns
-fileMatchPattern: "src/**/*.ts"
----
-```
-
-### Conversation History
-
-Search and read past Zed agent threads directly from the agent panel. Useful for recovering context from previous sessions, finding where a decision was made, or referencing past work.
-
-> **macOS only.** Reads from Zed's `threads.db` SQLite database with zstd decompression and `0-stable/db.sqlite` for active sidebar state.
-
-- **`thread_active`**: view currently open, unarchived chats across all Zed workspaces, with titles, projects, and last-interaction times.
-- **`thread_list`**: browse recent threads with summaries, timestamps, and project folders. Filter by project, search query, or `active_only: true`.
-- **`thread_search`**: full-text search across conversation content and titles. Decompresses zstd-compressed thread data and searches the actual messages. Scans the 100 most recent threads (`thread_count`, max 500) plus older threads whose title matches. Threads matching at least half the query's non-stopword terms are returned, ranked by terms matched, then title match, then recency. Sub-agent threads are excluded unless `include_subagents: true`.
-- **`thread_read`**: read a specific thread. Large threads (20+ messages) return a table of contents first; use offset or search to navigate to specific sections. Supports message truncation to manage context usage.
-
-### Multi-Agent Collaboration (`/agent-collab`)
-
-Work out tough architectural decisions, API contracts, refactors, or bug investigations autonomously using Zed's native `spawn_agent`.
-
-- Initiates a 2-to-3 round structured debate between specialized personas (e.g. Systems Architect vs SRE, Backend vs Frontend, Builder vs Adversary).
-- Uses `session_id` to maintain stateful context across turns for each sub-agent without human copy-pasting.
-- Synthesizes findings into an ADR-style deliverable with agreed direction, accepted trade-offs, and concrete next steps.
-- Can ingest context from existing or active threads via `thread_active` and `thread_read`.
-
-### Voice Mode
-
-Hands-free TTS feedback using macOS speech synthesis. Run `/toggle-voice-mode` or call the `voice_mode` tool directly.
-
-> **macOS only.** Monitors the conversation database and uses the macOS `say` command.
-
-- Uses the macOS `say` command with support for Siri neural voices (via the "system" voice option)
-- Spawns a detached watcher process that monitors the conversation file for new agent responses
-- Scoped to the current project to prevent cross-project interference
-- Skips reading sub-agent results by default to avoid noise during multi-agent workflows
-- Interrupts active speech immediately when you send a new message
-
-Configure via env vars in your Zed settings: `SUPER_DEV_VOICE` (voice name), `SUPER_DEV_VOICE_RATE` (words per minute), `SUPER_DEV_SPEECH_MODE` (summary or full).
+1. **Plan (`spec-plan` skill + `super-dev spec`)**: Describe your feature or bugfix. The agent pressure-tests the idea, scaffolds `.specs/<name>/` (`requirements.md`, `design.md`, `tasks.md`, `state.json`) in `feature` (EARS notation) or `bugfix` (Bug Condition / Preservation Checks / Fix Checks) mode, runs `super-dev spec analyze` to surface ambiguity/conflicts/gaps as concrete questions, and gates each phase behind `super-dev spec approve` (validating required sections and bidirectional requirement-to-task coverage).
+2. **Execute (`spec-execute` skill + `super-dev spec task-complete`)**: Orchestrates implementation by delegating wave-ordered tasks (`[T1]`/`[T2]`/`[T3]` verification tiers) to sub-agents while keeping the main thread clean. When a parent task completes, `super-dev spec task-complete` automatically commits the work with a conventional commit message (opt out with `--no-auto-commit`).
 
 ### Upstream Merges
 
-For projects that fork or customize an upstream template repository. Run `/upstream-merge` to start a guided merge workflow.
+For projects that fork or customize an upstream template repository, trigger the `upstream-merge` skill or run `super-dev upstream` directly.
 
-**Setup**: call `upstream_status` with `remote_url` to add the git remote and record the config under the `upstream` key in `.super-dev/config.json`. `.super-dev/config.json` is the unified, committable project config: Super Dev preserves unknown keys (such as `_comment` or `architecture`) and maintains `.super-dev/.gitignore` automatically so ephemeral files (`merge-state.json`, `comments/`, `flags.json`, `config.local.json`) stay untracked without putting `.super-dev/` in the repository's root `.gitignore`. For backwards compatibility, legacy `.upstream/config.json` and `.zed/super-dev/config.json` files are still read as fallbacks (resolution order: `.super-dev/config.json` → `.upstream/config.json` → `.zed/super-dev/config.json`). The file can be hand-written; `remote` defaults to `upstream` and `branch` to `main`.
-
-- **paths**: per-path merge policy, `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]`. `ours` keeps your version, `theirs` takes upstream, `manual-review` always stops and asks. The `why` text is shown for manual-review files.
-- **policies** (legacy): the older map form, `{ "always_ours": [...], "always_theirs": [...], "manual_review": [...] }`. It is still read and merged with `paths` so existing configs keep working, but new configs should use `paths`.
-- **base**: the upstream commit you last synced. Only needed when upstream rewrote its history and `git merge-base` finds a very old commit. The tool then three-way merges against `base` and records a normal merge with upstream as the second parent, so later syncs find the right merge-base on their own and `base` goes stale harmlessly.
-- **verify**: gates for `upstream_verify`. Each entry is a shell string (passes on exit 0) or `{ "command", "expect_empty": true, "expect_output": "..." }`. Defaults to typecheck and lint for the detected package manager. `verify_timeout_ms` defaults to 600000. These commands run through a shell by design, because they come from your committed config; all git calls run without a shell.
-- **baseline**: gates run by `start_merge` on the pre-merge commit, before any branch is created or anything is merged, in the same format as `verify`. Use them to capture whatever the verify gates compare against, such as screenshot baselines. If a baseline gate fails, modifies tracked files, commits or switches branches, the merge does not start and the tool changes nothing. Every gate gets a `SUPER_DEV_UPSTREAM_PHASE` environment variable (`baseline` or `verify`), so one script can serve both phases.
-- **artifacts**: a glob or array of globs, relative to the project root, matching the diff artifacts your gates write (for example `test-results/**/*-diff.png`). `upstream_verify` lists every match with its absolute path and approval status, and does not report success while any is unapproved. `upstream_complete` refuses to commit until the user has approved each one, passed in `approve_artifacts`. Approval is tied to the artifact's content hash, so an artifact regenerated with different content needs approving again. Gates should delete stale artifacts from earlier runs themselves. Start each glob with a fixed directory, as in the example: the scan walks only that directory (skipping `.git` and `node_modules`), so a glob such as `**/*-diff.png` walks the whole project on every `upstream_verify` and `upstream_complete`. A leading `./` is ignored. The globs are recorded when the merge starts, and both tools keep enforcing them even if `artifacts` is edited or removed mid-merge. An `artifacts` value that is present but invalid is an error, never an empty gate.
-- **migrationsDir**: where SQL migrations live (default `supabase/migrations`).
-- **reTimestampMigrations**: By default (`true`), upstream Supabase database migrations are dynamically re-timestamped to the moment of the merge to prevent chronological execution errors in your CI/CD pipelines. Set to `false` to disable this behavior.
-- **Categories**: group files by type (dependencies, UI components, infrastructure) with glob patterns
+Configure upstream behavior under the `upstream` key in `.super-dev/config.json` (fallbacks: `.upstream/config.json` → `.zed/super-dev/config.json`):
 
 ```json
 {
   "upstream": {
-    "_comment": ["Kept as-is by the tool."],
+    "_comment": ["Kept as-is by super-dev."],
     "base": "d58f6b277c333c41f8066b89fb3dc187fdf73b0a",
     "paths": [
       { "path": "supabase/migrations/**", "policy": "ours", "why": "Our database history." }
@@ -279,45 +387,36 @@ For projects that fork or customize an upstream template repository. Run `/upstr
 }
 ```
 
-**Merge workflow:**
+Key config options:
+- **`paths`**: `[{ "path": "<glob>", "policy": "ours" | "theirs" | "manual-review", "why": "..." }]` (legacy `policies` map is still read and merged for backwards compatibility).
+- **`base`**: Optional last-synced upstream commit when upstream rewrote history and `git merge-base` no longer finds the previous sync.
+- **`baseline` & `verify`**: Shell commands (pass on exit `0`) or `{ "command", "expect_empty": true, "expect_output": "..." }`. `baseline` runs on the pre-merge commit during `super-dev upstream status --start-merge`; `verify` runs during `super-dev upstream verify` with live output streaming. Every gate receives `SUPER_DEV_UPSTREAM_PHASE` (`baseline` or `verify`).
+- **`artifacts`**: Relative glob(s) starting with a fixed directory (e.g. `test-results/**/*-diff.png`). `super-dev upstream verify` lists every matching artifact with its approval status, and `super-dev upstream complete` refuses to commit until each artifact's content hash is explicitly approved via `--approve-artifact`.
+- **`migrationsDir` & `reTimestampMigrations`**: Defaults to `supabase/migrations` and `true`, dynamically re-timestamping upstream SQL migrations to prevent chronological CI/CD errors.
+- **`categories`**: Glob-based file categories for grouped conflict resolution (`resolve-batch --category`).
 
-1. **Assessment**: check how many commits you're behind since the base, review what changed
-2. **Start merge**: runs the `baseline` gates on the pre-merge commit, then merges on a new `upstream-merge-<timestamp>` branch, or on `merge_branch` (the current branch merges in place). Untracked files do not block it. Only the `merge` strategy exists; `rebase` was never implemented and has been removed.
-3. **Resolution**: `upstream_resolve_batch` applies ours/theirs path policies to every changed file, not only conflicts, so files upstream adds under an `ours` path are removed. Resolving by `category` touches only conflicts, so files in that category that merged cleanly keep your changes. Then work through manual conflicts one by one with diffs and recommendations
-4. **Verification**: run the configured gates (or typecheck and lint) and list any diff artifacts matching `artifacts`
-5. **Approval**: show every listed artifact to the user. Any visual difference is a regression until the user approves it; pass only the approved ones to `upstream_complete` as `approve_artifacts`
-6. **Complete**: commits tracked files only (`git add -u`) on the merge branch and stops. It merges into another branch only when you pass `merge_to`; it no longer merges into `main` by default.
+### Architecture Viewer (`arch_view` / `/arch`)
 
-Merge-resolution tools (`upstream_categorize_changes`, `upstream_resolve_file`, `upstream_resolve_batch`, `upstream_diff_file`, `upstream_verify`, `upstream_complete`, `upstream_abort`) are hidden until a merge is active, then disappear when it completes.
+Interactive multi-diagram canvas for exploring, inspecting, and discussing system architectures:
 
-### Architecture Viewer
+- **Multi-diagram discovery & sidebar**: Automatically discovers `*.md` files in `docs/architecture/` (or configured `architecture.source`), switching diagrams without page reloads and syncing `?doc=...`.
+- **FigJam-style canvas & node inspector**: Two-finger trackpad pan, Spacebar grab, cursor-centered zoom, and a slide-over node inspector drawer showing structured status, summary, invariants, and constraints.
+- **Ephemeral local server & live reload**: Localhost-only (`127.0.0.1`) HTTP/SSE server with debounced `fs.watch` live reload and 15-minute inactivity auto-shutdown, plus client-side **Export HTML** and **Export SVG**.
+- **Zero-config auto-scaffolding**: If no architecture docs exist yet, scaffolds `docs/architecture/overview.md` and links it from `AGENTS.md`.
+- **Canvas discussions & ADRs (`/arch`)**: Press <kbd>C</kbd> in the browser to drop comment pins directly on nodes or canvas areas, conduct a live back-and-forth review, and archive the transcript to `docs/architecture/discussions/YYYY-MM-DD-<slug>.md` with automatic links under `## Architecture Decision History`. Search past discussions via `arch_view({ action: "history", ... })`.
 
-Interactive multi-diagram canvas for exploring, inspecting, and presenting system architectures. Run the `arch_view` tool to launch the browser viewer.
+### Voice Mode (`voice_mode` / `/toggle-voice-mode` — Zed on macOS)
 
-- **Multi-diagram discovery & sidebar navigation**: Automatically discovers all `*.md` files in `docs/architecture/` (or your configured source directory) and renders them as a clickable sidebar navigation list with diagram titles, filenames, and item counts. Switch between architecture diagrams instantly without page reloads, with active diagrams synced to URL query params (`?doc=...`).
-- **FigJam-style dynamic canvas navigation**: Two-finger trackpad panning with native momentum and diagonal freedom, Spacebar grab tool, and middle-click drag. Gentle, natural cursor-centered exponential pinch zoom (and <kbd>Cmd</kbd>/<kbd>Ctrl</kbd> + wheel) that eliminates jarring leaps. Intelligent aspect-ratio framing ensures tall vertical architectures (like pipeline flows) start comfortably readable and top-aligned without shrinking to a tiny ribbon.
-- **Side-by-side node inspector drawer**: Click any node or subgraph in the active diagram to slide open a dedicated right-side inspector drawer (~400px wide) displaying structured status badges, summary, invariants, and constraints rendered from markdown via Marked.js. Clicked nodes receive an active `.node-selected` highlight ring and drop shadow, and the canvas smoothly auto-pans left if a clicked node is positioned underneath the drawer. Dismiss on `✕`, <kbd>Escape</kbd>, or clicking the canvas background.
-- **Ephemeral local HTTP server & debounced live watcher**: Spawns an ephemeral Node.js HTTP server bound strictly to `127.0.0.1` with a 15-minute inactivity auto-shutdown and graceful process exit hooks. Watches markdown files with `fs.watch` debounced at 150ms. Real-time changes push to connected clients via Server-Sent Events (SSE), updating diagrams in real-time while preserving your active zoom and pan coordinates.
-- **Client-side export**: Header controls allow one-click **Export HTML** (a standalone, self-contained portable HTML bundle for offline viewing) and **Export SVG** (vector graphic with embedded styling). Both run entirely in the browser with zero server roundtrips.
-- **Zero-config auto-scaffolding**: If called when no architecture documentation exists, `arch_view` automatically scaffolds `docs/architecture/overview.md` with a clean starter Mermaid template and links it under `## Project Reference Docs` in `AGENTS.md`.
-- **Live canvas discussion & speech bubbles (`/arch`)**: Run the `/arch` slash command to launch the viewer and enter an interactive review loop. Press <kbd>C</kbd> (or click the Comment button) to enter Comment Mode and drop comment pins directly on any node or canvas area. Comments broadcast instantly via REST and SSE, sending rich architectural context (node ID, label, upstream/downstream connections, section constraints, and conversation history) to the agent.
-- **Context preservation via sub-agents**: When `/arch` is invoked during an active planning or coding session, the live review loop is delegated to an isolated sub-agent. The sub-agent manages the multi-turn discussion on the canvas and returns an executive briefing to the parent thread upon conclusion, keeping the main context window 100% clean for implementation.
-- **Discussion archiving & Architecture Decision Records (ADRs)**: Conclude discussions by clicking **End Discussion** in the viewer or calling `arch_view({ action: "end", text: "..." })`. The full transcript is archived to `docs/architecture/discussions/YYYY-MM-DD-<slug>.md` with structured YAML frontmatter, executive summary, key trade-offs, and threaded conversation transcript. Super Dev automatically appends or updates an entry linking to the discussion under `## Architecture Decision History` in the active document.
-- **Discussion history & search (`action: "history"`)**: Query past architectural decisions and discussion transcripts with `arch_view({ action: "history", doc: "overview.md", query: "keyword" })`. Filters by document and searches across titles, summaries, discussed nodes, and discussion content.
+Hands-free TTS feedback using macOS speech synthesis (`say` with Siri neural voices via `"system"`). Spawns a detached project-scoped watcher that reads new Zed agent responses, skips sub-agent results by default, and interrupts active speech when you send a new message.
+
+Configure defaults via env vars in your MCP server config: `SUPER_DEV_VOICE`, `SUPER_DEV_VOICE_RATE`, `SUPER_DEV_SPEECH_MODE` (`summary` or `full`).
 
 ### Project Directory & Configuration (`.super-dev/`)
 
-Super Dev stores all per-project config and runtime state in a single editor-agnostic `.super-dev/` directory:
+Super Dev stores per-project configuration and ephemeral state in an editor-agnostic `.super-dev/` directory:
 
-- `.super-dev/config.json` — unified, committable project config (`architecture`, `upstream`, etc.)
-- `.super-dev/.gitignore` — automatically created and maintained by Super Dev to ignore ephemeral/local files (`merge-state.json`, `comments/`, `flags.json`, `config.local.json`) so `.super-dev/config.json` can be committed without adding `.super-dev/` to your root `.gitignore`
-- `.super-dev/merge-state.json` — transient active upstream merge state (gitignored)
-- `.super-dev/comments/` — live `arch_view` canvas comment cache (gitignored)
-- `.super-dev/flags.json` — local deprecation watch flags (gitignored)
-
-For backwards compatibility with existing repos, Super Dev falls back to legacy `.upstream/config.json` (for `upstream` config) and `.zed/super-dev/config.json` when `.super-dev/config.json` does not define the setting, as well as legacy `.upstream/merge-state.json`, `.zed/super-dev/comments/`, and `.super-dev-flags.json`.
-
-#### Configuration Schema (`.super-dev/config.json`)
+- `.super-dev/config.json` — committable project config (`architecture`, `upstream`, etc.)
+- `.super-dev/.gitignore` — automatically created and maintained so ephemeral files (`merge-state.json`, `comments/`, `flags.json`, `config.local.json`) stay untracked without ignoring `.super-dev/` at the repo root
 
 ```json
 {
@@ -334,56 +433,38 @@ For backwards compatibility with existing repos, Super Dev falls back to legacy 
 }
 ```
 
-- `architecture.source`: Directory containing architecture markdown files, or a specific file path (defaults to `"docs/architecture"`).
-- `architecture.reference`: Markdown documentation file where architecture links are referenced (defaults to `"AGENTS.md"`).
+Project conventions live in standard files (`AGENTS.md`, `CLAUDE.md`, `DESIGN.md`) that agents read directly with normal file tools.
 
 ---
 
 ## Updating
 
-Run `/super-dev-update` from any project, or call the `super_dev_update` tool directly. It:
+From any project, run:
 
-1. **Symlinks skills** from the repo's `skills/` into `~/.agents/skills/`
-2. **Pulls latest** from git
-3. **Rebuilds** the MCP server
+```bash
+super-dev update
+```
 
-Skills update immediately via symlinks — edits to files in `skills/` are reflected in Zed without any restart. MCP tool and prompt changes require an MCP server restart to take effect.
-
-On first run, the tool creates the symlinks. After that, `git pull && npm install` also works since symlinks are already in place.
+This syncs all 9 skills to `~/.agents/skills/`, pulls latest from git, rebuilds `dist/`, and verifies the `~/.local/bin/super-dev` symlink and `PATH`. Skills update immediately through symlinks; if you use the lean MCP server, restart it in your editor after MCP code or prompt changes.
 
 ---
 
-## Architecture
-
-A few deliberate design choices:
-
-**Minimal tool surface.** MCP tools consume context window and decision-making overhead for the agent. Every always-visible tool has to justify its presence. Related actions are consolidated into single tools with optional parameters (e.g. `upstream_status` handles init, status checks, and merge starts) rather than exposing three separate tools.
-
-**Progressive tool exposure.** Tools that only make sense during a specific workflow are hidden until needed. The 7 upstream merge-resolution tools only appear after a merge is started, then disappear when it completes or aborts. Similarly, `spec_analyze` only appears when a spec is in the requirements phase. This keeps the agent focused.
-
-**Consolidated prompts.** Slash commands are kept to a minimum by combining related workflows. `/design` handles both building new UI and refining existing surfaces rather than splitting into separate build/polish/setup commands. The agent figures out the mode from context.
-
-**Skills vs. MCP prompts.** Pure-instruction prompts with no MCP tool dependencies live as Zed skills in `skills/` (code-review, design-system, bug-hunt, bug-hunt-diff, agent-collab). They're symlinked to `~/.agents/skills/` so Zed can auto-invoke them without a server round-trip. Tool-coupled prompts that orchestrate MCP tools stay in `prompts/` as MCP prompts (spec-plan, spec-execute, upstream-merge, etc.).
-
-**Prompts for orchestration, tools for mechanics.** Multi-step workflows like spec planning, code review, and design are driven by prompts (markdown instructions) that let the agent adapt to context. Tools handle the mechanical parts: creating files, managing state transitions, marking tasks complete, git operations. The spec workflow is the most tool-heavy, with 5 tools for managing the lifecycle, but the actual planning and decision-making happens in the prompt.
-
 ## Extending
 
-**Add an MCP prompt** (tool-coupled): drop a `.md` file in `prompts/`. The first `# Heading` becomes the description. Use this when the prompt needs to orchestrate MCP tools.
+- **Add a CLI command**: Add core logic in `src/lib/`, wire subcommand parsing in `src/cli/`, and register the command group in `src/cli.ts`.
+- **Add an Agent Skill**: Create `skills/<name>/SKILL.md` and run `super-dev install` to symlink it into `~/.agents/skills/` (and `~/.claude/skills/` if installed).
+- **Add an interactive MCP tool or prompt** (only for stateful/long-lived interactive sessions): Implement the tool in `src/lib/`, add the allowlisted prompt in `prompts/`, and register both in `src/index.ts`.
 
-**Add a Zed skill** (pure instructions): create a directory in `skills/<name>/` with a `SKILL.md` file. Run `/super-dev-update` to symlink it into `~/.agents/skills/`. Use this for instruction-only prompts with no MCP tool dependencies — they auto-invoke and don't require the server.
-
-**Add a tool**: create a module in `src/lib/`, export a `ToolDef[]` array, register in `src/index.ts`.
-
-**Add a rule**: create a `.md` file in your project's `.rules/` with YAML front-matter (see [Project Rules](#project-rules)).
+---
 
 ## Scripts
 
 | Command | Description |
-|---------|-------------|
-| `npm run build` | Compile TypeScript to `dist/` |
-| `npm run dev` | Run directly via tsx |
-| `npm start` | Run the compiled server |
+|---|---|
+| `npm run build` | Compile TypeScript to `dist/` and ensure executable bits on `dist/cli.js`, `dist/index.js`, `cli.sh`, `run.sh` |
+| `npm test` | Run the test suite (`tsx --test test/*.test.ts`) |
+| `npm run dev` | Run the lean MCP server directly via `tsx` |
+| `npm start` | Run the compiled lean MCP server (`node dist/index.js`) |
 
 ## License
 

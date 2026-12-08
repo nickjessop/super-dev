@@ -5,7 +5,14 @@ import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import {
-  upstreamTools,
+  upstreamStatus,
+  upstreamCategorize,
+  upstreamDiff,
+  upstreamResolve,
+  upstreamResolveBatch,
+  upstreamVerify,
+  upstreamComplete,
+  upstreamAbort,
   loadConfig,
   loadMergeState,
   getEffectivePolicies,
@@ -14,13 +21,15 @@ import {
   validateConfig,
   normalizeConfig,
 } from "../src/lib/upstream-tools.js";
+import { runUpstream } from "../src/cli/upstream.js";
+import { CliError } from "../src/cli/args.js";
 import {
   getSuperDevDir,
   getSuperDevGitignorePath,
   getZedSuperDevDir,
   SUPER_DEV_GITIGNORE_ENTRIES,
 } from "../src/lib/settings.js";
-import type { ToolResult } from "../src/types.js";
+import type { CommandResult } from "../src/types.js";
 
 // Keep the developer's global git config (hooks, signing, aliases) out of the fixtures.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -57,14 +66,34 @@ function commitFiles(dir: string, files: Record<string, string | null>, message:
   return g(dir, "rev-parse", "HEAD");
 }
 
-function text(result: ToolResult): string {
-  return result.content.map((c) => c.text).join("\n");
+type UpstreamFn = (
+  args: Record<string, unknown>,
+  ctx: { projectRoot: string },
+) => Promise<CommandResult>;
+
+const upstreamFns: Record<string, UpstreamFn> = {
+  upstream_status: upstreamStatus as UpstreamFn,
+  upstream_categorize_changes: upstreamCategorize as UpstreamFn,
+  upstream_diff_file: upstreamDiff as UpstreamFn,
+  upstream_resolve_file: upstreamResolve as UpstreamFn,
+  upstream_resolve_batch: upstreamResolveBatch as UpstreamFn,
+  upstream_verify: upstreamVerify as UpstreamFn,
+  upstream_complete: upstreamComplete as UpstreamFn,
+  upstream_abort: upstreamAbort as UpstreamFn,
+};
+
+function text(result: CommandResult): string {
+  return result.text;
 }
 
-async function call(name: string, args: Record<string, unknown>, projectRoot: string): Promise<ToolResult> {
-  const tool = upstreamTools.find((t) => t.name === name);
-  assert.ok(tool, `tool ${name} exists`);
-  return tool.handler(args, { projectRoot });
+async function call(
+  name: string,
+  args: Record<string, unknown>,
+  projectRoot: string,
+): Promise<CommandResult> {
+  const fn = upstreamFns[name];
+  assert.ok(fn, `tool ${name} exists`);
+  return fn(args, { projectRoot });
 }
 
 function tempDir(): { root: string; cleanup: () => void } {
@@ -208,7 +237,7 @@ test("init with remote_url preserves hand-written keys and does not shadow .upst
     writeFileSync(configPath, JSON.stringify(handWrittenConfig, null, 2) + "\n");
 
     const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
-    assert.equal(result.isError, undefined, text(result));
+    assert.equal(result.ok, true, text(result));
 
     const saved = JSON.parse(readFileSync(configPath, "utf-8"));
     assert.deepEqual(saved._comment, handWrittenConfig._comment);
@@ -233,7 +262,7 @@ test("an option-like remote name is rejected with the config file named", async 
     writeFileSync(join(root, ".upstream", "config.json"), JSON.stringify({ remote: "--upload-pack=x" }));
 
     const result = await call("upstream_status", { verbose: false }, root);
-    assert.equal(result.isError, true);
+    assert.equal(result.ok, false);
     assert.match(text(result), /\.upstream[/\\]config\.json/);
     assert.match(text(result), /remote/);
     assert.doesNotMatch(text(result), /undefined/);
@@ -247,12 +276,12 @@ test("rewritten upstream history: recorded base gives a real two-parent merge of
   try {
     // HEAD and upstream/main share no history; only the recorded base makes this work.
     const status = await call("upstream_status", { verbose: true }, fx.fork);
-    assert.equal(status.isError, undefined, text(status));
+    assert.equal(status.ok, true, text(status));
     assert.match(text(status), /Commits behind: 1\n/);
     assert.match(text(status), /recorded base from config/);
 
     const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     assert.equal(g(fx.fork, "branch", "--show-current"), "sync");
 
     const state = loadMergeState(fx.fork);
@@ -277,10 +306,10 @@ test("rewritten upstream history: recorded base gives a real two-parent merge of
       { file: "shared.txt", strategy: "manual", manual_content: "line1-both\nline2\nline3\n" },
       fx.fork,
     );
-    assert.equal(resolved.isError, undefined, text(resolved));
+    assert.equal(resolved.ok, true, text(resolved));
 
     const done = await call("upstream_complete", { message: "chore: sync upstream" }, fx.fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
 
     const parents = g(fx.fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
     assert.equal(parents.length, 3, "merge commit has two parents");
@@ -308,7 +337,7 @@ test("resolve_batch ours removes an upstream-added, non-conflicted file under an
   const fx = buildRewrittenFixture();
   try {
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     const mergeBranch = g(fx.fork, "branch", "--show-current");
     assert.match(mergeBranch, /^upstream-merge-/);
 
@@ -319,14 +348,14 @@ test("resolve_batch ours removes an upstream-added, non-conflicted file under an
     assert.equal(state.conflicts.includes(migration), false);
 
     const batch = await call("upstream_resolve_batch", { strategy: "ours" }, fx.fork);
-    assert.equal(batch.isError, undefined, text(batch));
+    assert.equal(batch.ok, true, text(batch));
     assert.match(text(batch), /20990101000000_upstream\.sql \(removed\)/);
     assert.equal(existsSync(join(fx.fork, migration)), false);
     assert.equal(g(fx.fork, "ls-files", "--", "migrations"), "");
 
     // Abort returns to main and deletes the branch the tool created.
     const aborted = await call("upstream_abort", {}, fx.fork);
-    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.equal(aborted.ok, true, text(aborted));
     assert.equal(g(fx.fork, "branch", "--show-current"), "main");
     assert.equal(g(fx.fork, "branch", "--list", mergeBranch), "");
     assert.equal(g(fx.fork, "status", "--porcelain", "--untracked-files=no"), "");
@@ -351,13 +380,13 @@ test("untracked files neither block start_merge nor get committed; messages are 
     writeFileSync(join(fork, "scratch.txt"), "do not commit me\n");
 
     const started = await call("upstream_status", { start_merge: true }, fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     assert.match(text(started), /git merge-base/);
     const mergeBranch = g(fork, "branch", "--show-current");
 
     const message = 'chore: merge $HOME `echo pwned` "quoted" \'single\'';
     const done = await call("upstream_complete", { message }, fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
 
     assert.equal(g(fork, "log", "-1", "--format=%B"), message);
     const parents = g(fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
@@ -398,11 +427,16 @@ test("verify runs config gates and enforces expect_empty / expect_output", async
   }
 });
 
-test("strategy no longer offers rebase", () => {
-  const status = upstreamTools.find((t) => t.name === "upstream_status");
-  assert.ok(status);
-  const strategy = status.schema.strategy as unknown as { unwrap: () => { options: string[] } };
-  assert.deepEqual(strategy.unwrap().options, ["merge"]);
+test("strategy no longer offers rebase", async () => {
+  await assert.rejects(
+    () =>
+      runUpstream(
+        ["status", "--strategy", "rebase"],
+        { projectRoot: process.cwd(), json: false },
+        false,
+      ),
+    (err: unknown) => err instanceof CliError && err.exitCode === 2,
+  );
 });
 
 /** Upstream and a fork cloned from it, both sharing `baseFiles`. */
@@ -440,14 +474,14 @@ test("resolve_batch by category only touches conflicts, not files that merged cl
     commitFiles(fx.up, { "a/package.json": "1\n2\n3\n4\n5-up\n", "b/package.json": "x-up\n" }, "upstream");
 
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     const state = loadMergeState(fx.fork);
     assert.ok(state);
     assert.deepEqual(state.conflicts, ["b/package.json"]);
     assert.ok(state.allChangedFiles.includes("a/package.json"));
 
     const batch = await call("upstream_resolve_batch", { strategy: "theirs", category: "dependencies" }, fx.fork);
-    assert.equal(batch.isError, undefined, text(batch));
+    assert.equal(batch.ok, true, text(batch));
     assert.match(text(batch), /Files resolved: 1\n/);
     assert.equal(readFileSync(join(fx.fork, "b/package.json"), "utf-8"), "x-up\n");
     assert.equal(
@@ -476,7 +510,7 @@ test("re-timestamping renames upstream-added migrations but leaves untracked loc
     writeFileSync(wip, "-- 20250101000000 work in progress\n");
 
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
 
     const staged = g(fx.fork, "diff", "--cached", "--name-only", "HEAD", "--", "migrations").split("\n");
     assert.deepEqual(staged, ["migrations/20300101000001_up.sql"]);
@@ -513,7 +547,7 @@ test("re-timestamping catches an upstream migration that git would detect as a r
     );
 
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
 
     const added = g(fx.fork, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", "--", "migrations");
     assert.deepEqual(added.split("\n"), ["migrations/20300101000001_init.sql"]);
@@ -548,13 +582,13 @@ test("resolve_batch ours restores the source of an upstream rename under an ours
     );
 
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     const state = loadMergeState(fx.fork);
     assert.ok(state);
     assert.ok(state.allChangedFiles.includes("migrations/20000101000000_init.sql"));
 
     const batch = await call("upstream_resolve_batch", { strategy: "ours" }, fx.fork);
-    assert.equal(batch.isError, undefined, text(batch));
+    assert.equal(batch.ok, true, text(batch));
     assert.equal(g(fx.fork, "ls-files", "--", "migrations"), "migrations/20000101000000_init.sql");
     assert.equal(readFileSync(join(fx.fork, "migrations/20000101000000_init.sql"), "utf8"), body);
     assert.equal(existsSync(join(fx.fork, "migrations/20200101000000_init.sql")), false);
@@ -571,11 +605,11 @@ test("complete refuses to report success after the merge was aborted outside the
     const upstreamTip = commitFiles(fx.up, { "up.txt": "up\n" }, "upstream");
 
     const started = await call("upstream_status", { start_merge: true, merge_branch: "main" }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     g(fx.fork, "merge", "--abort");
 
     const refused = await call("upstream_complete", {}, fx.fork);
-    assert.equal(refused.isError, true, text(refused));
+    assert.equal(refused.ok, false, text(refused));
     assert.match(text(refused), /aborted or reset outside the tool/);
     assert.ok(loadMergeState(fx.fork), "tool state is kept so upstream_abort can clean up");
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), forkMain);
@@ -583,7 +617,7 @@ test("complete refuses to report success after the merge was aborted outside the
     // A merge the user committed by hand is still recognised as done.
     g(fx.fork, "merge", "--no-ff", "--no-edit", "upstream/main");
     const done = await call("upstream_complete", {}, fx.fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
     assert.match(text(done), new RegExp(`Parents: ${forkMain} ${upstreamTip}`));
     assert.equal(loadMergeState(fx.fork), null);
   } finally {
@@ -595,13 +629,13 @@ test("abort after a recorded-base merge with conflicts restores the fork exactly
   const fx = buildRewrittenFixture();
   try {
     const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     assert.equal(loadMergeState(fx.fork)?.baseSource, "config");
     assert.match(g(fx.fork, "ls-files", "-u"), /shared\.txt/, "conflict stages exist");
     assert.ok(existsSync(join(fx.fork, ".git", "MERGE_HEAD")));
 
     const aborted = await call("upstream_abort", {}, fx.fork);
-    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.equal(aborted.ok, true, text(aborted));
     assert.match(text(aborted), /^Merge aborted\./);
 
     assert.equal(g(fx.fork, "branch", "--show-current"), "main");
@@ -623,12 +657,12 @@ test("abort still cleans up a recorded-base merge whose MERGE_HEAD went missing"
   const fx = buildRewrittenFixture();
   try {
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     unlinkSync(join(fx.fork, ".git", "MERGE_HEAD"));
     assert.match(g(fx.fork, "ls-files", "-u"), /shared\.txt/);
 
     const aborted = await call("upstream_abort", {}, fx.fork);
-    assert.equal(aborted.isError, undefined, text(aborted));
+    assert.equal(aborted.ok, true, text(aborted));
     assert.match(text(aborted), /git reset --merge/);
     assert.equal(g(fx.fork, "branch", "--show-current"), "main");
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), fx.forkMain);
@@ -674,7 +708,7 @@ test("baseline gates run on the pre-merge commit and see the phase", async () =>
   });
   try {
     const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     assert.match(text(started), /### Baseline/);
     assert.equal(readFileSync(join(fx.fork, ".gate-baseline-sha"), "utf-8").trim(), fx.forkMain);
     assert.equal(readFileSync(join(fx.fork, ".gate-baseline-phase"), "utf-8").trim(), "baseline");
@@ -703,7 +737,7 @@ for (const [name, gate, pattern] of [
     const movesHead = /moved HEAD/.test(pattern.source);
     try {
       const started = await call("upstream_status", { start_merge: true }, fx.fork);
-      assert.equal(started.isError, true, text(started));
+      assert.equal(started.ok, false, text(started));
       assert.match(text(started), pattern);
       if (!movesHead) {
         assert.equal(g(fx.fork, "branch", "--show-current"), "main");
@@ -725,7 +759,7 @@ test("complete refuses until the user approves every diff artifact", async () =>
   });
   try {
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     const startHead = g(fx.fork, "rev-parse", "HEAD");
     const artifact = join(fx.fork, "out", "diff", "home-diff.png");
 
@@ -736,17 +770,17 @@ test("complete refuses until the user approves every diff artifact", async () =>
     assert.match(verified, /1 visual difference\(s\) are regressions until the user approves them/);
 
     const refused = await call("upstream_complete", {}, fx.fork);
-    assert.equal(refused.isError, true, text(refused));
+    assert.equal(refused.ok, false, text(refused));
     assert.ok(text(refused).includes(artifact), text(refused));
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
 
     const unknown = await call("upstream_complete", { approve_artifacts: ["out/diff/other-diff.png"] }, fx.fork);
-    assert.equal(unknown.isError, true, text(unknown));
+    assert.equal(unknown.ok, false, text(unknown));
     assert.match(text(unknown), /not current diff artifacts[\s\S]*other-diff\.png/);
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
 
     const done = await call("upstream_complete", { approve_artifacts: [artifact] }, fx.fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
     assert.match(text(done), /Approved visual differences:\n  - out\/diff\/home-diff\.png/);
     const parents = g(fx.fork, "rev-list", "--parents", "-n", "1", "HEAD").split(" ");
     assert.deepEqual(parents.slice(1), [fx.forkMain, fx.upstreamTip]);
@@ -759,7 +793,7 @@ test("an artifact that changed after approval needs approving again", async () =
   const fx = buildGateFixture({ artifacts: ["out/**/*-diff.png"] });
   try {
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
     writeFileSync(join(fx.fork, "out", "diff", "first-diff.png"), "first");
     writeFileSync(join(fx.fork, "out", "diff", "second-diff.png"), "second");
@@ -767,7 +801,7 @@ test("an artifact that changed after approval needs approving again", async () =
 
     // Approves the first; refuses because the second is still unapproved.
     const partial = await call("upstream_complete", { approve_artifacts: ["out/diff/first-diff.png"] }, fx.fork);
-    assert.equal(partial.isError, true, text(partial));
+    assert.equal(partial.ok, false, text(partial));
     assert.match(text(partial), /second-diff\.png/);
     assert.doesNotMatch(text(partial), /first-diff\.png/);
     assert.ok(loadMergeState(fx.fork)?.approvedArtifacts?.["out/diff/first-diff.png"]);
@@ -777,13 +811,13 @@ test("an artifact that changed after approval needs approving again", async () =
     assert.match(verified, /first-diff\.png \(NOT approved\)/);
 
     const stale = await call("upstream_complete", { approve_artifacts: ["out/diff/second-diff.png"] }, fx.fork);
-    assert.equal(stale.isError, true, text(stale));
+    assert.equal(stale.ok, false, text(stale));
     assert.match(text(stale), /first-diff\.png/);
     assert.doesNotMatch(text(stale), /second-diff\.png/);
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
 
     const done = await call("upstream_complete", { approve_artifacts: ["out/diff/first-diff.png"] }, fx.fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
   } finally {
     fx.cleanup();
   }
@@ -802,7 +836,7 @@ test("a ./-prefixed artifact glob still gates complete", async () => {
   const fx = buildGateFixture({ artifacts: "./out/**/*-diff.png" });
   try {
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
     mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
     writeFileSync(join(fx.fork, "out", "diff", "home-diff.png"), "one");
     const startHead = g(fx.fork, "rev-parse", "HEAD");
@@ -811,11 +845,11 @@ test("a ./-prefixed artifact glob still gates complete", async () => {
     assert.match(verified, /home-diff\.png \(NOT approved\)/);
 
     const refused = await call("upstream_complete", {}, fx.fork);
-    assert.equal(refused.isError, true, text(refused));
+    assert.equal(refused.ok, false, text(refused));
     assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
 
     const done = await call("upstream_complete", { approve_artifacts: ["./out/diff/home-diff.png"] }, fx.fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
   } finally {
     fx.cleanup();
   }
@@ -831,16 +865,16 @@ for (const [name, artifacts] of [
     const fx = buildGateFixture({ artifacts: "out/**/*-diff.png" });
     try {
       const started = await call("upstream_status", { start_merge: true }, fx.fork);
-      assert.equal(started.isError, undefined, text(started));
+      assert.equal(started.ok, true, text(started));
       const startHead = g(fx.fork, "rev-parse", "HEAD");
       writeFileSync(join(fx.fork, ".upstream", "config.json"), JSON.stringify({ artifacts }) + "\n");
 
       const verified = await call("upstream_verify", { commands: ["true"] }, fx.fork);
-      assert.equal(verified.isError, true, text(verified));
+      assert.equal(verified.ok, false, text(verified));
       assert.match(text(verified), /"artifacts"/);
 
       const refused = await call("upstream_complete", {}, fx.fork);
-      assert.equal(refused.isError, true, text(refused));
+      assert.equal(refused.ok, false, text(refused));
       assert.match(text(refused), /"artifacts"/);
       assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
     } finally {
@@ -853,7 +887,7 @@ test("start_merge refuses a malformed artifacts value", async () => {
   const fx = buildGateFixture({ artifacts: 5 });
   try {
     const started = await call("upstream_status", { start_merge: true }, fx.fork);
-    assert.equal(started.isError, true, text(started));
+    assert.equal(started.ok, false, text(started));
     assert.match(text(started), /"artifacts"/);
     assert.equal(loadMergeState(fx.fork), null);
   } finally {
@@ -869,7 +903,7 @@ for (const [name, config] of [
     const fx = buildGateFixture({ artifacts: "out/**/*-diff.png" });
     try {
       const started = await call("upstream_status", { start_merge: true }, fx.fork);
-      assert.equal(started.isError, undefined, text(started));
+      assert.equal(started.ok, true, text(started));
       assert.deepEqual(loadMergeState(fx.fork)?.artifactGlobs, ["out/**/*-diff.png"]);
       mkdirSync(join(fx.fork, "out", "diff"), { recursive: true });
       writeFileSync(join(fx.fork, "out", "diff", "home-diff.png"), "one");
@@ -880,7 +914,7 @@ for (const [name, config] of [
       assert.match(verified, /home-diff\.png \(NOT approved\)/);
 
       const refused = await call("upstream_complete", {}, fx.fork);
-      assert.equal(refused.isError, true, text(refused));
+      assert.equal(refused.ok, false, text(refused));
       assert.match(text(refused), /home-diff\.png/);
       assert.equal(g(fx.fork, "rev-parse", "HEAD"), startHead);
     } finally {
@@ -904,7 +938,7 @@ test("init with remote_url on a fresh repo creates .super-dev/config.json and .s
     writeFileSync(join(root, ".gitignore"), "node_modules/\n");
 
     const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
-    assert.equal(result.isError, undefined, text(result));
+    assert.equal(result.ok, true, text(result));
     assert.match(text(result), /\.super-dev[/\\]config\.json/);
 
     const configPath = join(getSuperDevDir(root), "config.json");
@@ -946,7 +980,7 @@ test("init with remote_url preserves hand-written keys in .super-dev/config.json
     );
 
     const result = await call("upstream_status", { remote_url: "https://example.com/kit.git" }, root);
-    assert.equal(result.isError, undefined, text(result));
+    assert.equal(result.ok, true, text(result));
 
     const saved = JSON.parse(readFileSync(configPath, "utf-8"));
     assert.deepEqual(saved.architecture, { source: "docs/arch", reference: "AGENTS.md" });
@@ -997,7 +1031,7 @@ test("committed .super-dev/config.json and .super-dev/.gitignore keep git status
     assert.equal(g(fork, "status", "--porcelain"), "", "clean before start_merge");
 
     const started = await call("upstream_status", { start_merge: true, merge_branch: "sync" }, fork);
-    assert.equal(started.isError, undefined, text(started));
+    assert.equal(started.ok, true, text(started));
 
     // Merge state exists at .super-dev/merge-state.json and is ignored by .super-dev/.gitignore
     assert.ok(existsSync(join(fork, ".super-dev", "merge-state.json")));
@@ -1008,7 +1042,7 @@ test("committed .super-dev/config.json and .super-dev/.gitignore keep git status
     assert.equal(existsSync(join(fork, ".upstream")), false);
 
     const done = await call("upstream_complete", { message: "chore: sync upstream" }, fork);
-    assert.equal(done.isError, undefined, text(done));
+    assert.equal(done.ok, true, text(done));
 
     assert.equal(existsSync(join(fork, ".super-dev", "merge-state.json")), false);
     assert.equal(g(fork, "status", "--porcelain"), "", "completely clean after upstream_complete");
