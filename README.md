@@ -55,8 +55,8 @@ cd super-dev
 What this does:
 - Builds TypeScript to `dist/` and sets executable bits (`npm install`).
 - Opens an **interactive skill checklist** in your terminal so you choose only the skills you want (`todo` is included by default; Space to toggle, `a` for all/none, Enter to confirm). Your selection is saved in `~/.super-dev/install.json` so future `super-dev update` runs respect your choices and never re-install skills you unchecked.
-- Prompts (in interactive TTY sessions) whether to install a compact passive `super-dev todo` instructions snippet into detected global instruction files (`~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`).
-- Symlinks your selected skills into `~/.agents/skills/` (Zed, Codex, Cursor, Kiro, Cline) **and** `~/.claude/skills/` if Claude Code (`~/.claude/`) is installed.
+- Prompts (in interactive TTY sessions) whether to install a compact passive `super-dev todo` instructions snippet into detected global instruction files (`~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.kiro/steering/super-dev.md`).
+- Symlinks your selected skills into `~/.agents/skills/` (Zed, Codex, Cursor, Cline), `~/.claude/skills/` if Claude Code (`~/.claude/`) is installed, **and** `~/.kiro/skills/` if Kiro (`~/.kiro/`) is installed.
 - Creates a Node-version-safe symlink at `~/.local/bin/super-dev -> <repo>/cli.sh` and checks your `PATH`.
 
 **Non-interactive / selective install flags** (for CI, scripts, or reconfiguring anytime):
@@ -77,7 +77,7 @@ super-dev install --agents-md-file <path>          # Target explicit file path (
 Skills load on demand, which means an agent may not think to check existing cross-session todos on turn 1 unless prompted. Enabling the optional managed snippet injects a compact passive `super-dev todo` reminder into your global agent instruction files alongside the `todo` skill:
 
 - **Non-destructive markers**: Wrapped strictly between `<!-- super-dev:start -->` and `<!-- super-dev:end -->` so all of your own rules stay untouched.
-- **Auto-detected targets**: `~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` (or pass one or more explicit paths with `--agents-md-file <path>`).
+- **Auto-detected targets**: `~/.config/zed/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.kiro/steering/super-dev.md` (or pass one or more explicit paths with `--agents-md-file <path>`).
 - **Lifecycle**: Opt in/out via the interactive `super-dev install` prompt or `--agents-md` / `--no-agents-md`. When enabled in `~/.super-dev/install.json`, `super-dev update` keeps the block synced automatically; `super-dev uninstall` cleanly strips only the marker-delimited block.
 
 You can also pass flags directly to the one-line installer:

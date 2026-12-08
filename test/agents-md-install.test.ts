@@ -127,7 +127,7 @@ describe("resolveAgentsMdTargets", () => {
     }
   });
 
-  test("auto-detects only existing ~/.config/zed, ~/.claude, and ~/.codex directories without creating missing ones", () => {
+  test("auto-detects only existing ~/.config/zed, ~/.claude, ~/.codex, and ~/.kiro directories without creating missing ones", () => {
     const { root, cleanup } = createTempDir("super-dev-targets-home-");
     const prevHome = process.env.HOME;
     try {
@@ -143,14 +143,22 @@ describe("resolveAgentsMdTargets", () => {
         join(root, ".codex", "AGENTS.md"),
       ]);
       assert.equal(existsSync(join(root, ".claude")), false);
+      assert.equal(existsSync(join(root, ".kiro")), false);
 
       mkdirSync(join(root, ".claude"), { recursive: true });
-      const allThree = resolveAgentsMdTargets();
-      assert.deepEqual(allThree, [
+      mkdirSync(join(root, ".kiro"), { recursive: true });
+      const allFour = resolveAgentsMdTargets();
+      assert.deepEqual(allFour, [
         join(root, ".config", "zed", "AGENTS.md"),
         join(root, ".claude", "CLAUDE.md"),
         join(root, ".codex", "AGENTS.md"),
+        join(root, ".kiro", "steering", "super-dev.md"),
       ]);
+      assert.equal(
+        existsSync(join(root, ".kiro", "steering")),
+        false,
+        "resolveAgentsMdTargets must not create ~/.kiro/steering on disk",
+      );
     } finally {
       if (prevHome === undefined) {
         delete process.env.HOME;

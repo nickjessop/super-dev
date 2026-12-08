@@ -101,6 +101,12 @@ export interface UpdateOptions {
    * Pass null to explicitly disable Claude Code skill syncing.
    */
   claudeDir?: string | null;
+  /**
+   * Kiro config directory (defaults to ~/.kiro when skillsDestDir is not overridden).
+   * When present on disk, skills are also symlinked into <kiroDir>/skills/.
+   * Pass null to explicitly disable Kiro skill syncing.
+   */
+  kiroDir?: string | null;
   /** Path to persisted install selection JSON (defaults to ~/.super-dev/install.json). */
   installConfigPath?: string | null;
   /** Explicitly enable (true) or disable (false) managed AGENTS.md snippet sync. Undefined = preserve saved config (do not auto-enable). */
@@ -245,6 +251,7 @@ export function resolveAgentsMdTargets(
     { dir: join(home, ".config", "zed"), file: join(home, ".config", "zed", "AGENTS.md") },
     { dir: join(home, ".claude"), file: join(home, ".claude", "CLAUDE.md") },
     { dir: join(home, ".codex"), file: join(home, ".codex", "AGENTS.md") },
+    { dir: join(home, ".kiro"), file: join(home, ".kiro", "steering", "super-dev.md") },
   ];
 
   const targets: string[] = [];
@@ -546,7 +553,7 @@ function extractSkillSummary(skillMdPath: string): string {
 }
 
 export function resolveSkillTargets(
-  opts?: Pick<UpdateOptions, "skillsDestDir" | "claudeDir">,
+  opts?: Pick<UpdateOptions, "skillsDestDir" | "claudeDir" | "kiroDir">,
 ): Array<{ dir: string; label: string }> {
   const primaryDir = resolve(
     opts?.skillsDestDir ?? join(getHomeDir(), ".agents", "skills"),
@@ -555,8 +562,8 @@ export function resolveSkillTargets(
     { dir: primaryDir, label: "~/.agents/skills" },
   ];
 
-  // If skillsDestDir was explicitly overridden (e.g. hermetic tests) and claudeDir
-  // wasn't specified, do not touch the user's real ~/.claude directory.
+  // If skillsDestDir was explicitly overridden (e.g. hermetic tests) and claudeDir/kiroDir
+  // weren't specified, do not touch the user's real ~/.claude or ~/.kiro directories.
   const claudeDir =
     opts?.claudeDir !== undefined
       ? opts.claudeDir
@@ -566,8 +573,22 @@ export function resolveSkillTargets(
 
   if (claudeDir && existsSync(claudeDir)) {
     const claudeSkillsDir = resolve(join(claudeDir, "skills"));
-    if (claudeSkillsDir !== primaryDir) {
+    if (!targets.some((t) => t.dir === claudeSkillsDir)) {
       targets.push({ dir: claudeSkillsDir, label: "~/.claude/skills" });
+    }
+  }
+
+  const kiroDir =
+    opts?.kiroDir !== undefined
+      ? opts.kiroDir
+      : opts?.skillsDestDir !== undefined
+        ? null
+        : join(getHomeDir(), ".kiro");
+
+  if (kiroDir && existsSync(kiroDir)) {
+    const kiroSkillsDir = resolve(join(kiroDir, "skills"));
+    if (!targets.some((t) => t.dir === kiroSkillsDir)) {
+      targets.push({ dir: kiroSkillsDir, label: "~/.kiro/skills" });
     }
   }
 
@@ -1199,6 +1220,7 @@ export async function superDevUninstall(
     | "skillsSrcDir"
     | "skillsDestDir"
     | "claudeDir"
+    | "kiroDir"
     | "installConfigPath"
     | "agentsMdFiles"
     | "localBinDir"

@@ -1157,6 +1157,86 @@ describe("superDevUpdate unit tests", () => {
     }
   });
 
+  test("superDevInstall and superDevUpdate sync ~/.kiro/skills only when ~/.kiro exists, and superDevUninstall removes only repo symlinks", async () => {
+    const { root, cleanup } = createTempDir("super-dev-kiro-skills-");
+    try {
+      const skillsSrcDir = join(root, "skills-src");
+      const skillsDestDir = join(root, "agents-skills");
+      const kiroDir = join(root, ".kiro");
+      const installConfigPath = join(root, "install.json");
+      const localBinDir = join(root, "local-bin");
+      const cliShPath = join(root, "cli.sh");
+      const cliJsPath = join(root, "dist", "cli.js");
+
+      mkdirSync(join(skillsSrcDir, "spec-execute"), { recursive: true });
+      writeFileSync(
+        join(skillsSrcDir, "spec-execute", "SKILL.md"),
+        "---\nname: spec-execute\ndescription: Execute spec tasks.\n---\n# Spec Execute\n",
+        "utf-8",
+      );
+      writeFileSync(cliShPath, "#!/bin/sh\necho ok\n", "utf-8");
+      chmodSync(cliShPath, 0o755);
+
+      // 1. When ~/.kiro does NOT exist, install must NOT create ~/.kiro
+      const withoutKiro = await superDevInstall({
+        skillsSrcDir,
+        skillsDestDir,
+        kiroDir,
+        installConfigPath,
+        localBinDir,
+        cliShPath,
+        cliJsPath,
+        pathEnv: localBinDir,
+      });
+      assert.equal(withoutKiro.ok, true);
+      assert.equal(existsSync(kiroDir), false, "Must not create ~/.kiro when absent");
+
+      // 2. When ~/.kiro DOES exist, install and update sync selected skills into ~/.kiro/skills/
+      mkdirSync(kiroDir, { recursive: true });
+      const withKiro = await superDevUpdate({
+        skipPull: true,
+        skillsSrcDir,
+        skillsDestDir,
+        kiroDir,
+        installConfigPath,
+        localBinDir,
+        cliShPath,
+        cliJsPath,
+        pathEnv: localBinDir,
+      });
+      assert.equal(withKiro.ok, true);
+      const kiroSkillLink = join(kiroDir, "skills", "spec-execute");
+      assert.equal(lstatSync(kiroSkillLink).isSymbolicLink(), true);
+      assert.equal(readlinkSync(kiroSkillLink), resolve(skillsSrcDir, "spec-execute"));
+
+      // Put a user-authored skill and a third-party symlink in ~/.kiro/skills/
+      mkdirSync(join(kiroDir, "skills", "user-kiro-skill"), { recursive: true });
+      writeFileSync(join(kiroDir, "skills", "user-kiro-skill", "SKILL.md"), "# User\n", "utf-8");
+      const thirdPartySkill = join(root, "third-party-skill");
+      mkdirSync(thirdPartySkill, { recursive: true });
+      const thirdPartyLink = join(kiroDir, "skills", "third-party");
+      symlinkSync(thirdPartySkill, thirdPartyLink);
+
+      // 3. Uninstall removes repo skill links in both dirs while keeping user & third-party Kiro skills
+      const uninstalled = await superDevUninstall({
+        skillsSrcDir,
+        skillsDestDir,
+        kiroDir,
+        installConfigPath,
+        localBinDir,
+        cliShPath,
+        cliJsPath,
+      });
+      assert.equal(uninstalled.ok, true);
+      assert.equal((uninstalled.data?.removedSkills as unknown[]).length, 2);
+      assert.equal(existsSync(kiroSkillLink), false);
+      assert.equal(existsSync(join(kiroDir, "skills", "user-kiro-skill", "SKILL.md")), true);
+      assert.equal(lstatSync(thirdPartyLink).isSymbolicLink(), true);
+    } finally {
+      cleanup();
+    }
+  });
+
   test("selective skill install persists selection, prunes deselected repo symlinks, and superDevUpdate honors it", async () => {
     const { root, cleanup } = createTempDir("super-dev-selective-skills-");
     try {

@@ -7,7 +7,7 @@
 Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP server** for AI coding agents:
 - **`src/cli.ts` + `src/cli/`** (`dist/cli.js`, wrapped by `cli.sh`): zero-dependency Node CLI (`util.parseArgs`) exposing `upstream`, `spec`, `thread`, `todo`, `install`, `uninstall`, `update`.
 - **`src/lib/`**: typed core domain modules returning `CommandResult<T>` (`cmdOk` / `cmdErr`), plus the 2 interactive MCP modules (`arch-tools.ts`, `tts-tools.ts`).
-- **`skills/`**: Agent Skills (`SKILL.md`) symlinked into `~/.agents/skills/` (and `~/.claude/skills/` when `~/.claude` exists) by `super-dev install` / `super-dev update`.
+- **`skills/`**: Agent Skills (`SKILL.md`) symlinked into `~/.agents/skills/` (plus `~/.claude/skills/` when `~/.claude` exists and `~/.kiro/skills/` when `~/.kiro` exists) by `super-dev install` / `super-dev update`.
 - **`src/index.ts`** (`dist/index.js`, wrapped by `run.sh`): lean MCP server registering strictly `arch_view`, `voice_mode`, and prompts `arch` and `toggle-voice-mode` (`prompts/`).
 
 ## Build & Validation

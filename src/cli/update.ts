@@ -25,9 +25,9 @@ const UNINSTALL_USAGE = "super-dev uninstall";
 export const UPDATE_HELP = `Usage: ${UPDATE_USAGE}
 
 Update Super Dev: pull latest from git, rebuild, sync your selected skills to
-~/.agents/skills/ (and ~/.claude/skills/ if Claude Code is installed), re-sync
-managed global AGENTS.md/CLAUDE.md todo instructions when enabled, and verify
-the CLI binary symlink and PATH resolution.
+~/.agents/skills/ (plus ~/.claude/skills/ and ~/.kiro/skills/ when installed),
+re-sync managed global AGENTS.md/CLAUDE.md/Kiro steering instructions when
+enabled, and verify the CLI binary symlink and PATH resolution.
 
 Options:
   --skip-pull        Skip git pull and rebuild (only sync skills, managed AGENTS.md, and CLI link)
@@ -42,10 +42,10 @@ Examples:
 export const INSTALL_HELP = `Usage: ${INSTALL_USAGE}
 
 Install Super Dev locally: link ~/.local/bin/super-dev, select and symlink
-skills into ~/.agents/skills/ (and ~/.claude/skills/ if ~/.claude exists),
-optionally manage a compact \`super-dev todo\` snippet in global
-AGENTS.md/CLAUDE.md files, save your selection to ~/.super-dev/install.json
-for future \`super-dev update\` runs, and verify PATH.
+skills into ~/.agents/skills/ (plus ~/.claude/skills/ if ~/.claude exists and
+~/.kiro/skills/ if ~/.kiro exists), optionally manage a compact \`super-dev todo\`
+snippet in global AGENTS.md/CLAUDE.md/Kiro steering files, save your selection
+to ~/.super-dev/install.json for future \`super-dev update\` runs, and verify PATH.
 
 When run interactively in a terminal with no skill or --agents-md flags, opens
 an interactive skill checklist followed by a confirmation prompt for detected
@@ -82,10 +82,10 @@ Examples:
 export const UNINSTALL_HELP = `Usage: ${UNINSTALL_USAGE}
 
 Uninstall Super Dev: remove ~/.local/bin/super-dev, skill symlinks in
-~/.agents/skills/ (and ~/.claude/skills/) that point into this repository,
-managed super-dev blocks from global AGENTS.md/CLAUDE.md files, and
-~/.super-dev/install.json. User-authored skills and unrelated files or rules
-are never touched.
+~/.agents/skills/ (plus ~/.claude/skills/ and ~/.kiro/skills/) that point into
+this repository, managed super-dev blocks from global AGENTS.md/CLAUDE.md/Kiro
+steering files, and ~/.super-dev/install.json. User-authored skills and
+unrelated files or rules are never touched.
 
 Options:
   --json             Output machine-readable JSON
