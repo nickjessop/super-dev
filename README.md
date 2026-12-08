@@ -1,12 +1,8 @@
-<p align="center">
-  <img src=".github/logo.png" alt="SuperDev" width="250">
-</p>
-<p align="center">
-  Give your AI coding workflow super powers.
-</p>
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-</p>
+<img src=".github/logo.png" alt="SuperDev" width="350">
+
+Give your AI coding workflow super powers.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP server** for AI coding agents (**Claude Code**, **Codex**, **Zed**, **Kiro CLI**, and other terminal-capable agents). It adds structured planning, selective upstream merges, deep code review, bug hunting, design system capture, interactive architecture review, task tracking, conversation history search, and voice feedback on top of your agent.
 
@@ -18,11 +14,11 @@ Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP se
 - 🤝 **Multi-agent collaboration**: autonomous multi-turn debates between specialized sub-agents (`agent-collab`)
 - ✅ **Task tracking**: lightweight persistent todo lists for ad-hoc multi-step work outside of specs (`todo`, `super-dev todo`)
 - 📊 **Architecture viewer & canvas discussion**: interactive multi-diagram canvas with pan/zoom, live reload, side-by-side node inspector, bidirectional canvas commenting, and ADR history (`arch_view`, `/arch`)
-- 🧵 **Conversation history** *(Zed on macOS)*: search and read past Zed agent sessions and active sidebar threads (`thread-history`, `super-dev thread`)
-- 🔊 **Voice mode** *(Zed on macOS)*: hands-free TTS feedback with Siri neural voices (`voice_mode`, `/toggle-voice-mode`)
+- 🧵 **Conversation history** (Zed, macOS only): search and read past Zed agent sessions and active sidebar threads (`thread-history`, `super-dev thread`)
+- 🔊 **Voice mode** (Zed, macOS only): hands-free TTS feedback with Siri neural voices (`voice_mode`, `/toggle-voice-mode`)
 - 🔄 **Self-updating**: sync skills, pull latest, rebuild, and verify CLI symlinks in one command (`super-dev update`)
 
-> **Compatibility:** The `super-dev` CLI (`upstream`, `spec`, `todo`, `update`), 9 of the 10 Agent Skills, and the `arch_view` MCP server work with **any** coding agent or terminal workflow. Only `super-dev thread` / `thread-history` and `voice_mode` are specific to **Zed on macOS** (they read Zed's local SQLite thread store).
+> **Compatibility:** The `super-dev` CLI (`upstream`, `spec`, `todo`, `install`, `uninstall`, `update`), 9 of the 10 Agent Skills, and the `arch_view` MCP server work with **any** coding agent or terminal workflow. Only `super-dev thread` / `thread-history` and `voice_mode` / `/toggle-voice-mode` are **(Zed, macOS only)** (they read Zed's local SQLite thread store).
 
 ---
 
@@ -32,9 +28,9 @@ Super Dev splits responsibilities into three deliberate layers:
 
 | Layer | What lives here | Why |
 |---|---|---|
-| **1. `super-dev` CLI** (`cli.sh` / `dist/cli.js`) | `upstream`, `spec`, `thread`, `todo`, `update` | **Zero MCP schema tax** for everyday workflows, **live stdout/stderr streaming** for long-running verification gates without MCP request timeouts, and **universal portability** across Zed, Claude Code, Codex, and Kiro CLI. |
-| **2. 10 Agent Skills** (`skills/` → `~/.agents/skills/`) | `upstream-merge`, `spec-plan`, `spec-execute`, `thread-history`, `todo`, `agent-collab`, `bug-hunt`, `bug-hunt-diff`, `code-review`, `design-system` | Loaded on demand by any Agent Skills–compatible client only when triggered. Pure markdown instructions orchestrating either the `super-dev` CLI or native sub-agents with no MCP round-trips. |
-| **3. Lean MCP Server** (`run.sh` / `dist/index.js`) | Strictly 2 interactive tools (`arch_view`, `voice_mode`) and 2 prompts (`arch`, `toggle-voice-mode`) | Reserved exclusively for stateful, long-lived interactive sessions (ephemeral local HTTP/SSE canvas server with long-poll comments, and detached macOS TTS watcher) that genuinely benefit from MCP lifecycle and slash prompts. |
+| **1. `super-dev` CLI** (`cli.sh` / `dist/cli.js`) | `upstream`, `spec`, `todo`, `install`, `uninstall`, `update`, `thread` (Zed, macOS only) | **Zero MCP schema tax** for everyday workflows, **live stdout/stderr streaming** for long-running verification gates without MCP request timeouts, and **universal portability** across Zed, Claude Code, Codex, and Kiro CLI. |
+| **2. 10 Agent Skills** (`skills/` → `~/.agents/skills/`) | `upstream-merge`, `spec-plan`, `spec-execute`, `todo`, `agent-collab`, `bug-hunt`, `bug-hunt-diff`, `code-review`, `design-system`, `thread-history` (Zed, macOS only) | Loaded on demand by any Agent Skills–compatible client only when triggered. Pure markdown instructions orchestrating either the `super-dev` CLI or native sub-agents with no MCP round-trips. |
+| **3. Lean MCP Server** (`run.sh` / `dist/index.js`) | Strictly 2 interactive tools (`arch_view`, `voice_mode` (Zed, macOS only)) and 2 prompts (`arch`, `toggle-voice-mode` (Zed, macOS only)) | Reserved exclusively for stateful, long-lived interactive sessions (ephemeral local HTTP/SSE canvas server with long-poll comments, and detached macOS TTS watcher) that genuinely benefit from MCP lifecycle and slash prompts. |
 
 ---
 
@@ -116,7 +112,7 @@ Safely removes `~/.local/bin/super-dev` and skill symlinks pointing into this re
 
 ### 2. Lean MCP Server Setup (Optional — for `arch_view` & `voice_mode`)
 
-You only need the MCP server if you want the interactive **Architecture Viewer** (`arch_view` / `/arch`) or **Voice Mode** (`voice_mode` / `/toggle-voice-mode`, Zed on macOS). All CLI commands and all 10 skills work without running the MCP server.
+You only need the MCP server if you want the interactive **Architecture Viewer** (`arch_view` / `/arch`) or **Voice Mode** (`voice_mode` / `/toggle-voice-mode`, Zed, macOS only). All CLI commands and all 10 skills work without running the MCP server.
 
 **Claude Code:**
 
@@ -167,7 +163,7 @@ The lean MCP server exposes only two groups (`arch` and `voice`). Disable either
 | `SUPER_DEV_DISABLE` Group | Tool | Prompt |
 |---|---|---|
 | `arch` | `arch_view` | `arch` (`/arch`) |
-| `voice` | `voice_mode` | `toggle-voice-mode` (`/toggle-voice-mode`) |
+| `voice` | `voice_mode` (Zed, macOS only) | `toggle-voice-mode` (`/toggle-voice-mode`) (Zed, macOS only) |
 
 #### Project Root Resolution (MCP `arch_view`)
 
@@ -254,9 +250,9 @@ super-dev spec task-complete user-auth 1.1
 
 ---
 
-### `super-dev thread`
+### `super-dev thread` (Zed, macOS only)
 
-Search and inspect local Zed agent conversations and active sidebar threads (**macOS only** — reads Zed's SQLite thread and workspace databases).
+Search and inspect local Zed agent conversations and active sidebar threads (reads Zed's local SQLite thread and workspace databases).
 
 | Subcommand | Description |
 |---|---|
@@ -318,7 +314,7 @@ All 10 skills live under `skills/` and are selectively symlinked into `~/.agents
 | `upstream-merge` | `super-dev upstream` | Guided 7-phase selective upstream merge with exhaustive file review and visual diff approval guardrails |
 | `spec-plan` | `super-dev spec` | Pressure-test ideas, write EARS requirements, run requirements analysis, research design, and plan wave-based tasks |
 | `spec-execute` | `super-dev spec` | Orchestrate approved spec tasks across parallel sub-agents in wave dependency order with auto-commits |
-| `thread-history` | `super-dev thread` | Search and read past Zed agent conversations and active sidebar threads *(Zed on macOS)* |
+| `thread-history` | `super-dev thread` | Search and read past Zed agent conversations and active sidebar threads (Zed, macOS only) |
 | `todo` | `super-dev todo` | Create, update, read, and clear persistent todo lists for ad-hoc multi-step tasks outside of specs |
 | `agent-collab` | Native sub-agents (+ optional `super-dev thread`) | Autonomous multi-turn collaboration/debate between two specialized sub-agents, synthesized into an ADR |
 | `code-review` | Pure instructions | Adversarial dual-track review: parallel architecture audit + diff-scoped security/logic hunt with consensus synthesis |
@@ -335,9 +331,9 @@ When configured, the MCP server (`run.sh` / `dist/index.js`) exposes strictly 2 
 | Type | Name | Group | Purpose |
 |---|---|---|---|
 | Tool | `arch_view` | `arch` | Launch interactive browser architecture viewer (`view`, `listen`, `reply`, `end`, `history`) with live reload, node inspector, canvas comments, and ADR archiving |
-| Tool | `voice_mode` | `voice` | Toggle macOS TTS speech feedback (`say` with Siri neural voices via `"system"` voice) |
+| Tool | `voice_mode` | `voice` | Toggle macOS TTS speech feedback (`say` with Siri neural voices via `"system"` voice) (Zed, macOS only) |
 | Prompt | `arch` (`/arch`) | `arch` | Launch the architecture viewer and conduct an interactive canvas discussion session (delegated to a sub-agent to keep main thread context clean) |
-| Prompt | `toggle-voice-mode` (`/toggle-voice-mode`) | `voice` | Enable or disable macOS voice mode |
+| Prompt | `toggle-voice-mode` (`/toggle-voice-mode`) | `voice` | Enable or disable voice mode (Zed, macOS only) |
 
 ---
 
@@ -393,9 +389,9 @@ Interactive multi-diagram canvas for exploring, inspecting, and discussing syste
 - **Zero-config auto-scaffolding**: If no architecture docs exist yet, scaffolds `docs/architecture/overview.md` and links it from `AGENTS.md`.
 - **Canvas discussions & ADRs (`/arch`)**: Press <kbd>C</kbd> in the browser to drop comment pins directly on nodes or canvas areas, conduct a live back-and-forth review, and archive the transcript to `docs/architecture/discussions/YYYY-MM-DD-<slug>.md` with automatic links under `## Architecture Decision History`. Search past discussions via `arch_view({ action: "history", ... })`.
 
-### Voice Mode (`voice_mode` / `/toggle-voice-mode` — Zed on macOS)
+### Voice Mode (`voice_mode` / `/toggle-voice-mode`) (Zed, macOS only)
 
-Hands-free TTS feedback using macOS speech synthesis (`say` with Siri neural voices via `"system"`). Spawns a detached project-scoped watcher that reads new Zed agent responses, skips sub-agent results by default, and interrupts active speech when you send a new message.
+Hands-free TTS feedback using macOS speech synthesis (`say` with Siri neural voices via `"system"`). Spawns a detached background watcher that monitors Zed's thread database for new agent responses, skips sub-agent results by default, and interrupts active speech when you send a new message.
 
 Configure defaults via env vars in your MCP server config: `SUPER_DEV_VOICE`, `SUPER_DEV_VOICE_RATE`, `SUPER_DEV_SPEECH_MODE` (`summary` or `full`).
 
@@ -449,7 +445,7 @@ This syncs your selected skills to `~/.agents/skills/` (and `~/.claude/skills/` 
 
 | Command | Description |
 |---|---|
-| `npm run build` | Compile TypeScript to `dist/` and ensure executable bits on `dist/cli.js`, `dist/index.js`, `cli.sh`, `run.sh` |
+| `npm run build` | Compile TypeScript to `dist/` and ensure executable bits on `dist/cli.js`, `dist/index.js`, `cli.sh`, `run.sh`, `install.sh` |
 | `npm test` | Run the test suite (`tsx --test test/*.test.ts`) |
 | `npm run dev` | Run the lean MCP server directly via `tsx` |
 | `npm start` | Run the compiled lean MCP server (`node dist/index.js`) |
