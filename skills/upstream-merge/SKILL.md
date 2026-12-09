@@ -101,7 +101,7 @@ This is the most critical phase. After conflicts are resolved, you MUST produce 
 1. Run `super-dev upstream categorize --diff-stats`
 2. For EVERY changed file, run `super-dev upstream diff <file>` to read what actually changed
 3. Read the file's current content to understand what the user has customized
-4. If the config has `tempFixes`, run `super-dev upstream status` to get each fix's verdict and evidence. When any fix has a `testCommand`, run `super-dev upstream status --verify-temp` instead, after all conflicts are resolved. The regression test runs on the merge result in a throwaway git worktree: first a control run with the fix applied, then again with the fix commits reverted (`git revert --no-commit`). Git commands in the worktree run with hooks disabled, and the worktree is removed afterwards. The merge branch, its index, and its working tree are never modified.
+4. If the config has `tempFixes`, run `super-dev upstream status` to get each fix's verdict and evidence. When any fix has a `testCommand`, run `super-dev upstream status --verify-temp` instead, after all conflicts are resolved. The regression test runs on the merge result in a throwaway git worktree: first a control run with the fix applied, then again with the fix commits reverted (`git revert --no-commit`). Git commands in the worktree run with hooks disabled, and the worktree is removed afterwards, even on Ctrl-C or SIGTERM. The merge branch, its index, and its working tree are never modified. With `--json`, a non-null `tempFixesError` means the assessment itself failed and `tempFixes` is empty; report the error to the user instead of treating it as "no fixes".
 
 #### Step 2: Produce the exhaustive review table
 
@@ -140,7 +140,7 @@ Group files by category and present them in tables like this:
 |---|-----|--------|--------------------|----------------|
 | 52 | `fix-null-deref` | Crash on empty input | 🗑️ `obsolete`: regression test passes with our fix reverted | ✅ **Take** upstream's fix, remove ours |
 | 53 | `pin-date-parse` | Wrong timezone in date parsing | ⚠ `likely-obsolete`: referenced PR #123 found in upstream history; no test registered | ⚠️ **Take BUT...** remove ours only after checking the bug is gone |
-| 54 | `retry-fetch` | Flaky network retries | 📌 `still-needed`: regression test fails with our fix reverted (PR #456 landed, but the bug remains) | ❌ **Keep ours** |
+| 54 | `retry-fetch` | Flaky network retries | 📌 `still-needed`: regression test fails with our fix reverted; PR #456 landed, but upstream does not contain our change and its fix covers a different code path | ❌ **Keep ours** |
 
 ---
 
@@ -156,13 +156,13 @@ For temporary fixes, map the verdict from `super-dev upstream status` onto these
 
 | Verdict | Meaning | Recommendation |
 |---------|---------|----------------|
-| 🗑️ `obsolete` | Regression test passes with the fix reverted, or upstream contains the exact patch (patch-ID match) | ✅ **Take** upstream's fix, remove ours |
+| 🗑️ `obsolete` | Regression test passes with the fix reverted, upstream contains the exact patch (patch-ID match), or upstream's tree already contains every change the fix makes (for example inside a squashed PR) | ✅ **Take** upstream's fix, remove ours |
 | ⚠ `likely-obsolete` | The referenced upstream commit or PR landed, but no test confirms the bug is gone | ⚠️ **Take BUT...** verify before removing |
-| 🔍 `needs-review` | Upstream changed files the fix touches, only some fix commits match, or the test could not run cleanly (revert conflict, test fails even with the fix, trial merge conflict) | 🔍 **Manual review** |
+| 🔍 `needs-review` | Upstream changed files the fix touches, upstream contains only some fix commits, the referenced PR landed and was then reverted, or the test could not run cleanly (revert conflict, test fails even with the fix, trial merge conflict) | 🔍 **Manual review** |
 | 📌 `still-needed` | Regression test fails with the fix reverted | ❌ **Keep ours** |
 | ❔ `unknown` | No evidence either way | 🔍 **Manual review** or ⏭️ **Defer** |
 
-Verdict precedence: the regression test outranks everything. A `still-needed` fix stays even if the referenced PR landed. A revert conflict is `needs-review`, never `obsolete`. An exact patch-ID match stays `obsolete` and skips the test, because reverting the fix would also remove upstream's identical change.
+Verdict precedence: the regression test outranks everything. A `still-needed` fix stays even if the referenced PR landed. A revert conflict is `needs-review`, never `obsolete`. When upstream already contains the fix's changes (an exact patch-ID match, or the fix's diff reverse-applies cleanly to upstream's tree), the test is skipped and the verdict is `obsolete`, because reverting the fix would also remove upstream's identical lines. If upstream contains only some fix commits, the test is skipped too and the verdict is `needs-review`. A `still-needed` verdict next to a landed reference deserves a look at the evidence before you recommend **Keep ours**: if upstream landed the same lines with small differences in the surrounding context, the content check misses it, and reverting the fix still removes upstream's copy. Compare the fix's diff with upstream's commit, and recommend 🔍 **Manual review** when they make the same change.
 
 #### Step 4: Present and wait for user decision
 

@@ -428,16 +428,17 @@ Key config options:
 }
 ```
 
-`super-dev upstream status` assesses each temporary fix against incoming upstream changes, cheapest check first, and lists a verdict with evidence (`tempFixes` in `--json`):
+`super-dev upstream status` assesses each temporary fix against incoming upstream changes, cheapest check first, and lists a verdict with evidence (`tempFixes` in `--json`; `tempFixesError` holds the message when the assessment itself failed):
 
 | Check | Runs | Result |
 |---|---|---|
 | File overlap | Always | Upstream changed files the fix touches: `needs-review` |
 | Patch-ID match | Always | Every fix commit's exact patch is upstream: `obsolete` |
-| Referenced commit/PR landed | When `removeWhen.upstreamCommit` or `removeWhen.pr` is set | Commit is an ancestor of upstream, or the PR number appears in upstream history: `likely-obsolete` |
+| Content match | Always | Upstream's tree already contains every change the fix makes, for example inside a squashed PR (the fix's diff reverse-applies cleanly): `obsolete`; only some fix commits: `needs-review` |
+| Referenced commit/PR landed | When `removeWhen.upstreamCommit` or `removeWhen.pr` is set | Commit is an ancestor of upstream, or the PR number appears in upstream history: `likely-obsolete`. A PR whose newest match is a `Revert "..."` commit: `needs-review` |
 | Regression test without the fix | Opt-in via `--verify-temp` or `verifyTempFixes` | Passes with the fix reverted: `obsolete`; fails: `still-needed` |
 
-The regression test outranks every other check, so a `still-needed` fix stays even if its referenced PR landed. With no evidence the verdict is `unknown`. The test runs on the merge result in a throwaway `git worktree`: a control run with the fix applied, then `git revert --no-commit` of the fix commits and a second run. A failing control run, a revert conflict, or a trial merge conflict gives `needs-review`, never `obsolete`. An exact patch-ID match skips the test and stays `obsolete`. Git commands in the worktree run with hooks disabled, and the worktree has no untracked files such as `node_modules`. The command sees `SUPER_DEV_UPSTREAM_PHASE=temp-verify`, `SUPER_DEV_TEMP_FIX_ID`, and `SUPER_DEV_PROJECT_ROOT`. The merge branch is never modified. The CLI only reports: removing a fix is always the user's decision, followed by `super-dev upstream temp remove <id>`.
+The regression test outranks every other check, so a `still-needed` fix stays even if its referenced PR landed. With no evidence the verdict is `unknown`. The test runs on the merge result in a throwaway `git worktree`: a control run with the fix applied, then `git revert --no-commit` of the fix commits and a second run. A failing control run, a revert conflict, or a trial merge conflict gives `needs-review`, never `obsolete`. When upstream already contains the fix's changes (patch-ID or content match), the test is skipped, because reverting the fix would also remove upstream's identical lines. After the merge is complete, the compared range is empty, so the evidence says that file overlap and patch-ID were not checked. Interrupting `--verify-temp` with Ctrl-C or SIGTERM still removes the worktree. Git commands in the worktree run with hooks disabled, and the worktree has no untracked files such as `node_modules`. The command sees `SUPER_DEV_UPSTREAM_PHASE=temp-verify`, `SUPER_DEV_TEMP_FIX_ID`, and `SUPER_DEV_PROJECT_ROOT`. The merge branch is never modified. The CLI only reports: removing a fix is always the user's decision, followed by `super-dev upstream temp remove <id>`.
 
 ### Architecture Viewer (`arch_view` / `/arch`)
 

@@ -164,6 +164,8 @@ export interface TempFixAssessment {
   /** Fix files that upstream also changed in the compared range. */
   overlappingFiles: string[];
   patchIdMatches: { fixSha: string; upstreamSha: string }[];
+  /** Fix commits without an identical upstream patch whose changes upstream's tree already contains. */
+  contentMatches: string[];
   referenceLanded: { kind: "commit" | "pr"; ref: string; upstreamSha?: string } | null;
   test: {
     ran: boolean;

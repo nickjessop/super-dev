@@ -1298,6 +1298,7 @@ type TempFixData = {
   files: string[];
   overlappingFiles: string[];
   patchIdMatches: { fixSha: string; upstreamSha: string }[];
+  contentMatches: string[];
   referenceLanded: { kind: string; ref: string; upstreamSha?: string } | null;
   test: { ran: boolean; result?: string; detail?: string };
 };
@@ -1622,4 +1623,124 @@ test("verify without verifyTempFixes or verify_temp does not run temp fix tests"
 test("validateConfig requires verifyTempFixes to be boolean", () => {
   assert.equal(validateConfig(normalizeConfig({ verifyTempFixes: true })), null);
   assert.match(validateConfig(normalizeConfig({ verifyTempFixes: "yes" })) ?? "", /verifyTempFixes/);
+});
+
+test("temp fix detection: upstream squashing the fix's hunks into a larger PR gives obsolete and skips the revert test", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST, pr: 123 });
+    // Same edit as the fix plus an unrelated file, so the patch-id differs.
+    commitFiles(
+      fx.up,
+      { "lib/vendor.js": vendorFile("const x = a?.y;"), "README.md": "# up, with fix\n" },
+      "Fix null deref (#123)",
+    );
+    const before = projectSnapshot(fx.fork);
+    const { fixes: plain } = await statusTempFixes(fx.fork);
+    assert.equal(plain[0].verdict, "obsolete");
+    assert.deepEqual(plain[0].patchIdMatches, []);
+    assert.deepEqual(plain[0].contentMatches, [fx.fixSha]);
+
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].verdict, "obsolete", fixes[0].evidence.join("\n"));
+    assert.equal(fixes[0].test.ran, false);
+    assert.equal(fixes[0].test.result, "skipped");
+    assert.match(fixes[0].test.detail ?? "", /already contains every change/);
+    assert.ok(fixes[0].evidence.some((e) => /already contains every change the fix makes/.test(e)));
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: partial patch-id match skips the revert test and gives needs-review", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const second = commitFiles(fx.fork, { "lib/extra.js": "export const extra = 1;\n" }, "fix: extra guard");
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST, commits: [fx.fixSha, second] });
+    const upSha = commitFiles(fx.up, { "lib/vendor.js": vendorFile("const x = a?.y;") }, "upstream fix");
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.deepEqual(fixes[0].patchIdMatches, [{ fixSha: fx.fixSha, upstreamSha: upSha }]);
+    assert.equal(fixes[0].test.ran, false);
+    assert.match(fixes[0].test.detail ?? "", /part of the fix/);
+    assert.equal(fixes[0].verdict, "needs-review");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp: a multi-commit fix registered out of order is reverted as a whole", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const second = commitFiles(fx.fork, { "lib/vendor.js": vendorFile("const x = a?.y;", "nine-fork") }, "fix: follow-up");
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST, commits: [second, fx.fixSha] });
+    commitFiles(fx.up, { "lib/guard.js": "export {};\n" }, "upstream guard");
+    const before = projectSnapshot(fx.fork);
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "passed-without-fix", fixes[0].test.detail);
+    assert.equal(fixes[0].verdict, "obsolete");
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: a referenced PR that upstream reverted gives needs-review; a re-land counts again", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { pr: 123 });
+    const landed = commitFiles(fx.up, { "README.md": "# fixed\n" }, "Fix thing (#123)");
+    const reverted = commitFiles(fx.up, { "README.md": "# up\n" }, 'Revert "Fix thing (#123)"');
+    const { fixes } = await statusTempFixes(fx.fork);
+    assert.equal(fixes[0].verdict, "needs-review");
+    assert.equal(fixes[0].referenceLanded, null);
+    assert.ok(
+      fixes[0].evidence.some((e) => e.includes(`landed (commit ${landed.slice(0, 12)}) but was reverted (commit ${reverted.slice(0, 12)})`)),
+      fixes[0].evidence.join("\n"),
+    );
+
+    const reland = commitFiles(fx.up, { "README.md": "# fixed again\n" }, "Reland: Fix thing (#123)");
+    const { fixes: after } = await statusTempFixes(fx.fork);
+    assert.equal(after[0].verdict, "likely-obsolete");
+    assert.deepEqual(after[0].referenceLanded, { kind: "pr", ref: "#123", upstreamSha: reland });
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: status after the merge is complete says the range is empty", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx);
+    commitFiles(fx.up, { "README.md": "# up v2\n" }, "docs");
+    g(fx.fork, "fetch", "-q", "upstream");
+    g(fx.fork, "merge", "-q", "--no-edit", "upstream/main");
+    const { res, fixes } = await statusTempFixes(fx.fork);
+    assert.equal(fixes[0].verdict, "unknown");
+    assert.ok(
+      fixes[0].evidence.some((e) => /upstream already merged\), so file overlap and patch-id were not checked/.test(e)),
+      fixes[0].evidence.join("\n"),
+    );
+    assert.ok(!fixes[0].evidence.includes("no overlap with upstream changes"));
+    assert.ok(!fixes[0].evidence.some((e) => /no identical patch among/.test(e)));
+    assert.equal(res.data?.tempFixesError, null);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("verify reports a temp fix assessment failure in data.tempFixesError", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: "true" });
+    setConfigKey(fx.fork, "verify", ["true"]);
+    setConfigKey(fx.fork, "base", "0123456789abcdef0123456789abcdef01234567");
+    const verified = await upstreamVerify({ verify_temp: true }, { projectRoot: fx.fork });
+    assert.equal(verified.ok, true, verified.text);
+    assert.deepEqual(verified.data?.tempFixes, []);
+    assert.match(String(verified.data?.tempFixesError ?? ""), /base/);
+    assert.match(verified.text, /Could not assess temporary fixes/);
+  } finally {
+    fx.cleanup();
+  }
 });
