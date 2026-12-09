@@ -778,7 +778,8 @@ describe("upstream CLI & live gate streaming", () => {
     assert.match(topHelp.stdout, /temp/);
   });
 
-  test("upstream status --verify-temp removes the throwaway worktree when interrupted with SIGTERM", async () => {
+  for (const [sig, exitCode] of [["SIGTERM", 143], ["SIGINT", 130]] as const) {
+  test(`upstream status --verify-temp stops the test's process tree and removes the worktree on ${sig}`, async () => {
     const { root, cleanup } = createTempDir("super-dev-cli-temp-signal-");
     try {
       const up = join(root, "up");
@@ -798,9 +799,13 @@ describe("upstream CLI & live gate streaming", () => {
       const fixSha = commitFiles(fork, { "lib/vendor.js": "const x = a?.y;\n" }, "fix");
       commitFiles(up, { "lib/guard.js": "export {};\n" }, "upstream guard");
       const started = join(root, "test-started");
+      const pidFile = join(root, "grandchild-pid");
+      // `sleep` runs as a grandchild of the CLI (child of the test's shell).
       const added = runCli([
         "--cwd", fork, "upstream", "temp", "add", "slow", "--reason", "crash", "--commit", fixSha,
-        "--test-command", `touch ${JSON.stringify(started)} && exec sleep 30`, "--json",
+        "--test-command",
+        `sleep 30 & echo $! > ${JSON.stringify(pidFile)} && touch ${JSON.stringify(started)} && wait`,
+        "--json",
       ]);
       assert.equal(added.status, 0, added.stderr);
 
@@ -823,14 +828,34 @@ describe("upstream CLI & live gate streaming", () => {
       assert.equal(during.length, 2, "the throwaway worktree exists while the test runs");
       const sandbox = during.find((p) => realpathSync(p) !== realpathSync(fork)) ?? "";
 
-      child.kill("SIGTERM");
-      assert.equal(await exited, 143);
+      const grandchild = Number(readFileSync(pidFile, "utf-8").trim());
+      assert.ok(grandchild > 0, "the grandchild pid was recorded");
+      const alive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      assert.ok(alive(grandchild), "the grandchild runs before the interrupt");
+
+      child.kill(sig);
+      assert.equal(await exited, exitCode);
       assert.equal(existsSync(sandbox), false, "the worktree directory is removed");
       assert.deepEqual(worktrees().map((p) => realpathSync(p)), [realpathSync(fork)]);
+      const goneBy = Date.now() + 5_000;
+      while (alive(grandchild) && Date.now() < goneBy) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const survived = alive(grandchild);
+      if (survived) process.kill(grandchild, "SIGKILL");
+      assert.equal(survived, false, "the test's grandchild process is stopped too");
     } finally {
       cleanup();
     }
   });
+  }
 
   test("upstream status --verify-temp --json emits tempFixes with verdicts; test output goes to stderr", () => {
     const { root, cleanup } = createTempDir("super-dev-cli-temp-status-");

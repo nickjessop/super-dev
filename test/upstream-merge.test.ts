@@ -1744,3 +1744,70 @@ test("verify reports a temp fix assessment failure in data.tempFixesError", asyn
     fx.cleanup();
   }
 });
+
+test("temp fix detection from a subdirectory config checks hunks outside it and runs the test from the subdirectory", async () => {
+  const fx = buildForkPair({
+    "lib/vendor.js": vendorFile("const x = a.y;"),
+    "pkg/marker.txt": "pkg\n",
+    "README.md": "# up\n",
+  });
+  try {
+    const pkg = join(fx.fork, "pkg");
+    commitFiles(
+      fx.fork,
+      {
+        "pkg/.super-dev/config.json":
+          JSON.stringify({ upstream: { remote: "upstream", branch: "main" } }, null, 2) + "\n",
+        "pkg/.super-dev/.gitignore": SUPER_DEV_GITIGNORE_ENTRIES.join("\n") + "\n",
+      },
+      "chore: super-dev config in pkg",
+    );
+    // The fix lives outside pkg/, where `git apply` would silently skip it.
+    const fixSha = commitFiles(fx.fork, { "lib/vendor.js": vendorFile("const x = a?.y;") }, "fix: guard null deref");
+    // Passes only when run from pkg/ and the bug is absent.
+    const testCommand = `test -f marker.txt && (grep -qF "?.y" ../lib/vendor.js || test -f ../lib/guard.js)`;
+    const added = await upstreamTempAdd(
+      { id: "vendor-null", reason: "upstream crashes on null", commits: [fixSha], test_command: testCommand } as Parameters<
+        typeof upstreamTempAdd
+      >[0],
+      { projectRoot: pkg },
+    );
+    assert.equal(added.ok, true, added.text);
+    g(fx.fork, "add", "pkg/.super-dev/config.json");
+    g(fx.fork, "commit", "-q", "-m", "chore: register temp fix");
+    commitFiles(fx.up, { "c.txt": "unrelated\n" }, "unrelated");
+
+    const { fixes: plain } = await statusTempFixes(pkg);
+    assert.deepEqual(plain[0].contentMatches, [], plain[0].evidence.join("\n"));
+    assert.equal(plain[0].verdict, "unknown");
+
+    const { fixes } = await statusTempFixes(pkg, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "failed-without-fix", fixes[0].test.detail);
+    assert.equal(fixes[0].verdict, "still-needed");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: a partial content match outranks a landed PR and gives needs-review", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const second = commitFiles(fx.fork, { "lib/extra.js": "export const extra = 1;\n" }, "fix: extra guard");
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST, commits: [fx.fixSha, second], pr: 123 });
+    // Upstream lands only the first commit's change, squashed with an unrelated edit.
+    commitFiles(
+      fx.up,
+      { "lib/vendor.js": vendorFile("const x = a?.y;"), "README.md": "# up, with fix\n" },
+      "Fix null deref (#123)",
+    );
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.deepEqual(fixes[0].patchIdMatches, []);
+    assert.deepEqual(fixes[0].contentMatches, [fx.fixSha]);
+    assert.equal(fixes[0].referenceLanded?.ref, "#123");
+    assert.equal(fixes[0].test.ran, false);
+    assert.match(fixes[0].test.detail ?? "", /part of the fix/);
+    assert.equal(fixes[0].verdict, "needs-review", fixes[0].evidence.join("\n"));
+  } finally {
+    fx.cleanup();
+  }
+});

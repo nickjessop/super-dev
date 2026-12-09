@@ -1999,12 +1999,19 @@ interface ShellRun {
 /**
  * Runs one shell command with a timeout (SIGTERM, then SIGKILL after 2s),
  * capturing output and optionally streaming it live. Never rejects.
+ *
+ * With `signal`, the command runs in its own process group (POSIX) and both
+ * abort and timeout signal the whole group, so the command's own children
+ * die too. The caller must handle SIGINT/SIGTERM and abort, because a
+ * terminal Ctrl-C no longer reaches a detached group. Without `signal`, the
+ * command stays in the CLI's group so Ctrl-C reaches it directly.
  */
 function runShellCommand(
   command: string,
   opts: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; stream?: GateStream; signal?: AbortSignal },
 ): Promise<ShellRun> {
   const { cwd, env, timeout, stream, signal } = opts;
+  const ownGroup = signal !== undefined && process.platform !== "win32";
   return new Promise<ShellRun>((resolveRun) => {
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -2020,8 +2027,29 @@ function runShellCommand(
       env,
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
-      signal,
+      detached: ownGroup,
     });
+
+    const kill = (sig: NodeJS.Signals): void => {
+      if (ownGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Group already gone; fall back to the direct child
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Process may have already exited
+      }
+    };
+    const onAbort = (): void => kill("SIGTERM");
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     const finish = (res: {
       code: number | null;
@@ -2032,6 +2060,7 @@ function runShellCommand(
       settled = true;
       clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener("abort", onAbort);
       resolveRun({
         stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
         stderr: Buffer.concat(stderrChunks).toString("utf-8"),
@@ -2044,18 +2073,8 @@ function runShellCommand(
 
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Process may have already exited
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Process may have already exited
-        }
-      }, 2000);
+      kill("SIGTERM");
+      killTimer = setTimeout(() => kill("SIGKILL"), 2000);
       killTimer.unref();
     }, timeout);
 
@@ -2981,19 +3000,25 @@ async function fixCommitsContainedIn(
   projectRoot: string,
 ): Promise<string[]> {
   if (shas.length === 0) return [];
+  // `git apply` silently skips patch paths outside its cwd and still exits 0,
+  // so a config in a subdirectory would read every outside hunk as contained.
+  // Run from the repository top level so the whole patch is checked.
+  const top = await runGit(["rev-parse", "--show-toplevel"], projectRoot);
+  const toplevel = top.code === 0 ? top.stdout.trim() : "";
+  if (!toplevel) return [];
   const dir = mkdtempSync(join(tmpdir(), "super-dev-temp-fix-index-"));
   const env = { GIT_INDEX_FILE: join(dir, "index") };
   try {
-    const read = await runGit(["read-tree", upstreamSha], projectRoot, { env });
+    const read = await runGit(["read-tree", upstreamSha], toplevel, { env });
     if (read.code !== 0) return [];
     const contained: string[] = [];
     for (const sha of shas) {
       const patch = await runGit(
         ["diff-tree", "-p", "--binary", "--full-index", "--root", "--no-commit-id", sha],
-        projectRoot,
+        toplevel,
       );
       if (patch.code !== 0 || !patch.stdout.trim()) continue;
-      const check = await runGitWithInput(["apply", "--cached", "--check", "-R"], projectRoot, patch.stdout, {
+      const check = await runGitWithInput(["apply", "--cached", "--check", "-R"], toplevel, patch.stdout, {
         env,
       });
       if (check.code === 0) contained.push(sha);
@@ -3055,7 +3080,10 @@ async function runTempFixTest(
   const command = fix.testCommand ?? "";
   let commit: string;
   let trialMerge = false;
+  // projectRoot relative to the repository top level ("" at the top, "pkg/" below it).
+  let prefix: string;
   try {
+    prefix = await git(["rev-parse", "--show-prefix"], projectRoot);
     const state = loadMergeState(projectRoot);
     const mergeHead = await getGitPath("MERGE_HEAD", projectRoot);
     if (state && existsSync(mergeHead)) {
@@ -3136,8 +3164,19 @@ async function runTempFixTest(
       SUPER_DEV_PROJECT_ROOT: projectRoot,
     };
 
+    // Run where the project's config lives, so a command written for a
+    // subdirectory package sees the same relative paths as in the project.
+    const testCwd = prefix ? join(tmp, prefix) : tmp;
+    if (!existsSync(testCwd)) {
+      return {
+        ran: false,
+        result: "setup-failed",
+        detail: `${prefix} does not exist in the merge result, so the test has nowhere to run`,
+      };
+    }
+
     stream?.stderr.write(`\n▶ [temp-verify ${fix.id}] with the fix: ${command}\n`);
-    const control = await runShellCommand(command, { cwd: tmp, env, timeout, stream, signal: abort.signal });
+    const control = await runShellCommand(command, { cwd: testCwd, env, timeout, stream, signal: abort.signal });
     if (!shellRunPassed(control)) {
       return {
         ran: true,
@@ -3167,7 +3206,7 @@ async function runTempFixTest(
     }
 
     stream?.stderr.write(`\n▶ [temp-verify ${fix.id}] without the fix: ${command}\n`);
-    const without = await runShellCommand(command, { cwd: tmp, env, timeout, stream, signal: abort.signal });
+    const without = await runShellCommand(command, { cwd: testCwd, env, timeout, stream, signal: abort.signal });
     if (shellRunPassed(without)) {
       return {
         ran: true,
@@ -3211,8 +3250,11 @@ function resolveTempFixVerdict(input: {
   if (input.missingCommits) return "needs-review";
   if (input.upstreamContains === "all") return "obsolete";
   if (input.referenceReverted) return "needs-review";
+  // A partial match skipped the test because it cannot isolate the fix, so
+  // it outranks a landed reference: the unmatched commits still need a look.
+  if (input.upstreamContains === "some") return "needs-review";
   if (input.referenceLanded) return "likely-obsolete";
-  if (input.overlap || input.upstreamContains === "some") return "needs-review";
+  if (input.overlap) return "needs-review";
   return "unknown";
 }
 
