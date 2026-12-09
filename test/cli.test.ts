@@ -778,6 +778,57 @@ describe("upstream CLI & live gate streaming", () => {
     assert.match(topHelp.stdout, /temp/);
   });
 
+  test("upstream status --verify-temp --json emits tempFixes with verdicts; test output goes to stderr", () => {
+    const { root, cleanup } = createTempDir("super-dev-cli-temp-status-");
+    try {
+      const up = join(root, "up");
+      const fork = join(root, "fork");
+      initGitRepo(up);
+      commitFiles(up, { "lib/vendor.js": "const x = a.y;\n", "README.md": "# up\n" }, "init");
+      git(root, "clone", "-q", "-o", "upstream", up, fork);
+      git(fork, "config", "user.name", "CLI Test");
+      git(fork, "config", "user.email", "cli-test@example.com");
+      mkdirSync(join(fork, ".super-dev"), { recursive: true });
+      writeFileSync(
+        join(fork, ".super-dev", "config.json"),
+        JSON.stringify({ upstream: { remote: "upstream", branch: "main" } }, null, 2) + "\n",
+        "utf-8",
+      );
+      commitFiles(fork, { ".super-dev/.gitignore": "*.json\n!config.json\n" }, "config");
+      const fixSha = commitFiles(fork, { "lib/vendor.js": "const x = a?.y;\n" }, "fix");
+      commitFiles(up, { "lib/guard.js": "export {};\n" }, "upstream guard");
+
+      const added = runCli([
+        "--cwd", fork, "upstream", "temp", "add", "vendor-null", "--reason", "crash", "--commit", fixSha,
+        "--test-command", "echo temp-test-output && (grep -qF '?.y' lib/vendor.js || test -f lib/guard.js)",
+        "--json",
+      ]);
+      assert.equal(added.status, 0, added.stderr);
+
+      const plain = runCli(["--cwd", fork, "upstream", "status", "--json"]);
+      assert.equal(plain.status, 0, plain.stderr);
+      const plainFixes = parseJsonStdout(plain).tempFixes as Array<{ id: string; verdict: string; test: { ran: boolean } }>;
+      assert.equal(plainFixes.length, 1);
+      assert.equal(plainFixes[0].id, "vendor-null");
+      assert.equal(plainFixes[0].verdict, "unknown");
+      assert.equal(plainFixes[0].test.ran, false);
+      assert.doesNotMatch(plain.stderr, /temp-test-output/);
+
+      const verified = runCli(["--cwd", fork, "upstream", "status", "--verify-temp", "--json"]);
+      assert.equal(verified.status, 0, verified.stderr);
+      const payload = parseJsonStdout(verified);
+      assert.equal(payload.ok, true);
+      const fixes = payload.tempFixes as Array<{ verdict: string; evidence: string[]; test: { result: string } }>;
+      assert.equal(fixes[0].test.result, "passed-without-fix");
+      assert.equal(fixes[0].verdict, "obsolete");
+      assert.ok(fixes[0].evidence.length > 0);
+      assert.match(verified.stderr, /temp-test-output/);
+      assert.doesNotMatch(verified.stdout, /temp-test-output\n/);
+    } finally {
+      cleanup();
+    }
+  });
+
   test("conflicting resolve flags exit 2", () => {
     const res1 = runCli(["upstream", "resolve", "foo.txt", "--strategy", "ours", "--stdin"]);
     assert.equal(res1.status, 2);

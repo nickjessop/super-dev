@@ -150,6 +150,34 @@ export interface UpstreamTempFix {
   addedAt?: string;
 }
 
+/** Verdict on whether a temporary fix is still needed after upstream changes. */
+export type TempFixVerdict = "obsolete" | "likely-obsolete" | "needs-review" | "still-needed" | "unknown";
+
+/** Result of assessing one temporary fix against incoming upstream changes. */
+export interface TempFixAssessment {
+  id: string;
+  verdict: TempFixVerdict;
+  /** Human-readable evidence for every check that ran. */
+  evidence: string[];
+  /** Files touched by the fix commits. */
+  files: string[];
+  /** Fix files that upstream also changed in the compared range. */
+  overlappingFiles: string[];
+  patchIdMatches: { fixSha: string; upstreamSha: string }[];
+  referenceLanded: { kind: "commit" | "pr"; ref: string; upstreamSha?: string } | null;
+  test: {
+    ran: boolean;
+    result?:
+      | "passed-without-fix"
+      | "failed-without-fix"
+      | "fails-with-fix"
+      | "revert-conflict"
+      | "setup-failed"
+      | "skipped";
+    detail?: string;
+  };
+}
+
 export interface UpstreamConfig {
   /** Git remote name. Defaults to "upstream" when the file omits it. */
   remote: string;
@@ -192,6 +220,11 @@ export interface UpstreamConfig {
    * verdict per entry; removal is always the user's decision.
    */
   tempFixes?: UpstreamTempFix[];
+  /**
+   * Makes `upstream verify` run the regression-test check for every temp fix
+   * that has a testCommand (in a throwaway git worktree with the fix reverted).
+   */
+  verifyTempFixes?: boolean;
   /** Unknown keys (e.g. `_comment`) are kept as-is. */
   [key: string]: unknown;
 }

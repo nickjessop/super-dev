@@ -1286,3 +1286,340 @@ test("validateConfig rejects malformed tempFixes entries", () => {
   );
   assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, testCommand: 5 }] })) ?? "", /testCommand/);
 });
+
+// ---------------------------------------------------------------------------
+// Temporary fix detection (status / --verify-temp / verify)
+// ---------------------------------------------------------------------------
+
+type TempFixData = {
+  id: string;
+  verdict: string;
+  evidence: string[];
+  files: string[];
+  overlappingFiles: string[];
+  patchIdMatches: { fixSha: string; upstreamSha: string }[];
+  referenceLanded: { kind: string; ref: string; upstreamSha?: string } | null;
+  test: { ran: boolean; result?: string; detail?: string };
+};
+
+function vendorFile(line2: string, line9 = "nine"): string {
+  return ["one", line2, "three", "four", "five", "six", "seven", "eight", line9, ""].join("\n");
+}
+
+/** Exit 0 means the bug is absent: the fork's guard or upstream's lib/guard.js. */
+const BUG_ABSENT_TEST = `grep -qF "?.y" lib/vendor.js || test -f lib/guard.js`;
+
+interface DetectFixture {
+  root: string;
+  up: string;
+  fork: string;
+  fixSha: string;
+  cleanup: () => void;
+}
+
+/** Upstream with lib/vendor.js; a fork that committed a super-dev config and a one-line fix. */
+function buildDetectFixture(): DetectFixture {
+  const fx = buildForkPair({ "lib/vendor.js": vendorFile("const x = a.y;"), "README.md": "# up\n" });
+  commitFiles(
+    fx.fork,
+    {
+      ".super-dev/config.json":
+        JSON.stringify({ upstream: { remote: "upstream", branch: "main" } }, null, 2) + "\n",
+      ".super-dev/.gitignore": SUPER_DEV_GITIGNORE_ENTRIES.join("\n") + "\n",
+    },
+    "chore: super-dev config",
+  );
+  const fixSha = commitFiles(fx.fork, { "lib/vendor.js": vendorFile("const x = a?.y;") }, "fix: guard null deref");
+  return { ...fx, fixSha };
+}
+
+/** Registers the fix and commits the config so the fork's working tree stays clean. */
+async function registerFix(fx: DetectFixture, extra: Record<string, unknown> = {}): Promise<void> {
+  const added = await upstreamTempAdd(
+    { id: "vendor-null", reason: "upstream crashes on null", commits: [fx.fixSha], ...extra } as Parameters<
+      typeof upstreamTempAdd
+    >[0],
+    { projectRoot: fx.fork },
+  );
+  assert.equal(added.ok, true, added.text);
+  g(fx.fork, "add", ".super-dev/config.json");
+  g(fx.fork, "commit", "-q", "-m", "chore: register temp fix");
+}
+
+function setConfigKey(fork: string, key: string, value: unknown): void {
+  const path = join(fork, ".super-dev", "config.json");
+  const raw = JSON.parse(readFileSync(path, "utf-8"));
+  raw.upstream[key] = value;
+  writeFileSync(path, JSON.stringify(raw, null, 2) + "\n");
+  g(fork, "add", ".super-dev/config.json");
+  g(fork, "commit", "-q", "-m", `chore: set ${key}`);
+}
+
+async function statusTempFixes(
+  fork: string,
+  args: Record<string, unknown> = {},
+): Promise<{ res: CommandResult; fixes: TempFixData[] }> {
+  const res = await upstreamStatus(args as Parameters<typeof upstreamStatus>[0], { projectRoot: fork });
+  assert.equal(res.ok, true, res.text);
+  return { res, fixes: (res.data?.tempFixes ?? []) as TempFixData[] };
+}
+
+/**
+ * Everything --verify-temp must leave untouched in the project. Fetches first
+ * because status itself fetches and so moves the remote-tracking refs.
+ */
+function projectSnapshot(fork: string): Record<string, string | null> {
+  g(fork, "fetch", "-q", "upstream");
+  const statePath = join(fork, ".super-dev", "merge-state.json");
+  return {
+    worktrees: g(fork, "worktree", "list", "--porcelain")
+      .split("\n")
+      .filter((l) => l.startsWith("worktree "))
+      .join("\n"),
+    head: g(fork, "rev-parse", "HEAD"),
+    branch: g(fork, "rev-parse", "--abbrev-ref", "HEAD"),
+    porcelain: g(fork, "status", "--porcelain"),
+    refs: g(fork, "for-each-ref", "--format=%(refname) %(objectname)"),
+    index: g(fork, "ls-files", "-s"),
+    mergeState: existsSync(statePath) ? readFileSync(statePath, "utf-8") : null,
+  };
+}
+
+test("temp fix detection: unrelated upstream change gives unknown with evidence", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx);
+    commitFiles(fx.up, { "README.md": "# up v2\n" }, "docs");
+    const { res, fixes } = await statusTempFixes(fx.fork);
+    assert.equal(fixes.length, 1);
+    assert.equal(fixes[0].verdict, "unknown");
+    assert.deepEqual(fixes[0].files, ["lib/vendor.js"]);
+    assert.deepEqual(fixes[0].overlappingFiles, []);
+    assert.ok(fixes[0].evidence.includes("no overlap with upstream changes"));
+    assert.equal(fixes[0].test.ran, false);
+    assert.equal(fixes[0].test.result, "skipped");
+    assert.match(res.text, /### Temporary Fixes/);
+    assert.match(res.text, /vendor-null: unknown/);
+    assert.match(res.text, /never removes temporary fixes/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: upstream changing a fixed file gives needs-review", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx);
+    commitFiles(fx.up, { "lib/vendor.js": vendorFile("const x = a.y;", "nine-up") }, "tweak");
+    const { fixes } = await statusTempFixes(fx.fork);
+    assert.equal(fixes[0].verdict, "needs-review");
+    assert.deepEqual(fixes[0].overlappingFiles, ["lib/vendor.js"]);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: byte-identical upstream patch gives obsolete and skips the test", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST });
+    const upSha = commitFiles(fx.up, { "lib/vendor.js": vendorFile("const x = a?.y;") }, "upstream fix");
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].verdict, "obsolete");
+    assert.deepEqual(fixes[0].patchIdMatches, [{ fixSha: fx.fixSha, upstreamSha: upSha }]);
+    assert.equal(fixes[0].test.ran, false);
+    assert.equal(fixes[0].test.result, "skipped");
+    assert.match(fixes[0].test.detail ?? "", /exact patch already upstream/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: referenced upstream commit that landed gives likely-obsolete", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const upSha = commitFiles(fx.up, { "README.md": "# fixed upstream\n" }, "real fix");
+    g(fx.fork, "fetch", "-q", "upstream");
+    await registerFix(fx, { upstream_commit: upSha });
+    const { fixes } = await statusTempFixes(fx.fork);
+    assert.equal(fixes[0].verdict, "likely-obsolete");
+    assert.deepEqual(fixes[0].referenceLanded, { kind: "commit", ref: upSha, upstreamSha: upSha });
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("temp fix detection: referenced PR number in upstream history gives likely-obsolete", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { pr: 123 });
+    commitFiles(fx.up, { "README.md": "# other\n" }, "Unrelated (#1234)");
+    const { fixes: before } = await statusTempFixes(fx.fork);
+    assert.equal(before[0].verdict, "unknown", "#1234 must not match #123");
+    const hit = commitFiles(fx.up, { "lib/guard.js": "export {};\n" }, "Fix thing (#123)");
+    const { fixes } = await statusTempFixes(fx.fork);
+    assert.equal(fixes[0].verdict, "likely-obsolete");
+    assert.deepEqual(fixes[0].referenceLanded, { kind: "pr", ref: "#123", upstreamSha: hit });
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("plain status never runs a temp fix testCommand or creates a worktree", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const marker = join(fx.root, "marker-should-not-exist");
+    await registerFix(fx, { test_command: `touch ${JSON.stringify(marker)}` });
+    commitFiles(fx.up, { "README.md": "# up v2\n" }, "docs");
+    const before = projectSnapshot(fx.fork);
+    const { res, fixes } = await statusTempFixes(fx.fork);
+    assert.equal(existsSync(marker), false);
+    assert.equal(fixes[0].test.ran, false);
+    assert.match(fixes[0].test.detail ?? "", /--verify-temp/);
+    assert.match(res.text, /--verify-temp/);
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp: upstream fixed the bug differently gives obsolete; project untouched", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST });
+    commitFiles(fx.up, { "lib/guard.js": "export const guard = true;\n" }, "upstream guard");
+    const before = projectSnapshot(fx.fork);
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.ran, true);
+    assert.equal(fixes[0].test.result, "passed-without-fix", fixes[0].test.detail);
+    assert.equal(fixes[0].verdict, "obsolete");
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp: test failing without the fix gives still-needed, even when the reference landed", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const upSha = commitFiles(fx.up, { "README.md": "# claimed fix\n" }, "claimed fix");
+    g(fx.fork, "fetch", "-q", "upstream");
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST, upstream_commit: upSha });
+    const before = projectSnapshot(fx.fork);
+    const { fixes: plain } = await statusTempFixes(fx.fork);
+    assert.equal(plain[0].verdict, "likely-obsolete");
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "failed-without-fix", fixes[0].test.detail);
+    assert.equal(fixes[0].verdict, "still-needed");
+    assert.ok(fixes[0].referenceLanded);
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp: a fix that cannot be reverted cleanly gives needs-review, never obsolete", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST });
+    commitFiles(fx.up, { "lib/vendor.js": vendorFile("const x = b.y;") }, "upstream rewrites the line");
+    // Merge upstream by hand, resolving the conflict to a different line than the fix wrote.
+    g(fx.fork, "fetch", "-q", "upstream");
+    try {
+      g(fx.fork, "merge", "-q", "--no-edit", "upstream/main");
+    } catch {
+      // expected conflict
+    }
+    writeFileSync(join(fx.fork, "lib/vendor.js"), vendorFile("const x = b?.y;"));
+    g(fx.fork, "add", "lib/vendor.js");
+    g(fx.fork, "commit", "-q", "--no-edit");
+    const before = projectSnapshot(fx.fork);
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "revert-conflict", fixes[0].test.detail);
+    assert.equal(fixes[0].verdict, "needs-review");
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp: a test that fails with the fix applied gives needs-review", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: "exit 3" });
+    commitFiles(fx.up, { "lib/guard.js": "export {};\n" }, "upstream guard");
+    const before = projectSnapshot(fx.fork);
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "fails-with-fix");
+    assert.equal(fixes[0].verdict, "needs-review");
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp: a trial merge that conflicts gives needs-review", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST });
+    commitFiles(fx.up, { "lib/vendor.js": vendorFile("const x = b.y;") }, "upstream rewrites the line");
+    const before = projectSnapshot(fx.fork);
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "setup-failed");
+    assert.match(fixes[0].test.detail ?? "", /trial merge/);
+    assert.equal(fixes[0].verdict, "needs-review");
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("--verify-temp and verifyTempFixes use the uncommitted merge result during an active merge", async () => {
+  const fx = buildDetectFixture();
+  try {
+    await registerFix(fx, { test_command: BUG_ABSENT_TEST });
+    setConfigKey(fx.fork, "verify", ["true"]);
+    setConfigKey(fx.fork, "verifyTempFixes", true);
+    commitFiles(fx.up, { "lib/guard.js": "export {};\n" }, "upstream guard");
+    const started = await upstreamStatus({ start_merge: true }, { projectRoot: fx.fork });
+    assert.equal(started.ok, true, started.text);
+    assert.ok(existsSync(join(fx.fork, ".git", "MERGE_HEAD")), "merge is left uncommitted");
+    assert.ok(existsSync(join(fx.fork, "lib/guard.js")));
+
+    const before = projectSnapshot(fx.fork);
+    const { fixes } = await statusTempFixes(fx.fork, { verify_temp: true });
+    assert.equal(fixes[0].test.result, "passed-without-fix", fixes[0].test.detail);
+    assert.equal(fixes[0].verdict, "obsolete");
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+    assert.ok(existsSync(join(fx.fork, ".git", "MERGE_HEAD")));
+
+    const verified = await upstreamVerify({}, { projectRoot: fx.fork });
+    assert.equal(verified.ok, true, verified.text);
+    const verifyFixes = verified.data?.tempFixes as TempFixData[];
+    assert.equal(verifyFixes[0].verdict, "obsolete");
+    assert.match(verified.text, /### Temporary Fixes/);
+    assert.deepEqual(projectSnapshot(fx.fork), before);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("verify without verifyTempFixes or verify_temp does not run temp fix tests", async () => {
+  const fx = buildDetectFixture();
+  try {
+    const marker = join(fx.root, "marker-should-not-exist");
+    await registerFix(fx, { test_command: `touch ${JSON.stringify(marker)}` });
+    setConfigKey(fx.fork, "verify", ["true"]);
+    const verified = await upstreamVerify({}, { projectRoot: fx.fork });
+    assert.equal(verified.ok, true, verified.text);
+    assert.deepEqual(verified.data?.tempFixes, []);
+    assert.equal(existsSync(marker), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("validateConfig requires verifyTempFixes to be boolean", () => {
+  assert.equal(validateConfig(normalizeConfig({ verifyTempFixes: true })), null);
+  assert.match(validateConfig(normalizeConfig({ verifyTempFixes: "yes" })) ?? "", /verifyTempFixes/);
+});

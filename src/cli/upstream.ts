@@ -72,7 +72,7 @@ type UpstreamSubcommand =
 
 const USAGE: Record<UpstreamSubcommand, string> = {
   status:
-    "super-dev upstream status [--remote <name>] [--branch <name>] [--remote-url <url>] [--base <commit>] [--verbose] [--start-merge] [--merge-branch <name>]",
+    "super-dev upstream status [--remote <name>] [--branch <name>] [--remote-url <url>] [--base <commit>] [--verbose] [--start-merge] [--merge-branch <name>] [--verify-temp]",
   categorize: "super-dev upstream categorize [--diff-stats]",
   diff: "super-dev upstream diff <file> [--context <lines>]",
   resolve:
@@ -80,7 +80,7 @@ const USAGE: Record<UpstreamSubcommand, string> = {
   "resolve-batch":
     "super-dev upstream resolve-batch --strategy <ours|theirs> [--category <name> | --file <path>...]",
   verify:
-    "super-dev upstream verify [--command <cmd>...] [--deps-installed] [--fix]",
+    "super-dev upstream verify [--command <cmd>...] [--deps-installed] [--fix] [--verify-temp]",
   complete:
     "super-dev upstream complete [--message <msg>] [--merge-to <branch>] [--no-cleanup] [--approve-artifact <path>...]",
   abort: "super-dev upstream abort",
@@ -146,6 +146,7 @@ Options:
   --verbose               Show additional details
   --start-merge           Run baseline gates and start merging upstream
   --merge-branch <name>   Branch to merge on (default: new upstream-merge-<timestamp>)
+  --verify-temp           Run each temporary fix's --test-command in a throwaway git worktree with the fix reverted
 
 Example:
   super-dev upstream status --start-merge --merge-branch sync/upstream
@@ -205,6 +206,8 @@ Options:
   --command <cmd>         Verification command to run (repeatable; overrides config)
   --deps-installed        Indicate dependencies have already been installed
   --fix                   Append ' -- --fix' to lint commands
+  --verify-temp           Run each temporary fix's --test-command in a throwaway git worktree with the fix reverted
+                          (always on when the upstream config sets "verifyTempFixes": true)
 
 Example:
   super-dev upstream verify --command "npm run typecheck" --command "npm test"
@@ -393,12 +396,14 @@ export async function runUpstream(
           verbose: { type: "boolean" },
           "start-merge": { type: "boolean" },
           "merge-branch": { type: "string" },
+          "verify-temp": { type: "boolean" },
         },
         usage,
       );
       rejectExtraPositionals(positionals, 0, usage);
 
       const startMerge = values["start-merge"] === true;
+      const verifyTemp = values["verify-temp"] === true;
       return upstreamStatus(
         {
           remote: typeof values.remote === "string" ? values.remote : undefined,
@@ -414,10 +419,11 @@ export async function runUpstream(
             typeof values["merge-branch"] === "string"
               ? values["merge-branch"]
               : undefined,
+          verify_temp: verifyTemp ? true : undefined,
         },
         {
           projectRoot: ctx.projectRoot,
-          stream: startMerge ? resolveGateStream(ctx) : undefined,
+          stream: startMerge || verifyTemp ? resolveGateStream(ctx) : undefined,
         },
       );
     }
@@ -599,6 +605,7 @@ export async function runUpstream(
           command: { type: "string", multiple: true },
           "deps-installed": { type: "boolean" },
           fix: { type: "boolean" },
+          "verify-temp": { type: "boolean" },
         },
         usage,
       );
@@ -610,6 +617,7 @@ export async function runUpstream(
           commands: commands.length > 0 ? commands : undefined,
           deps_installed: values["deps-installed"] === true ? true : undefined,
           fix: values.fix === true,
+          verify_temp: values["verify-temp"] === true ? true : undefined,
         },
         {
           projectRoot: ctx.projectRoot,

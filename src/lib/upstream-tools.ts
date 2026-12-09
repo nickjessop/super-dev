@@ -8,8 +8,11 @@ import {
   unlinkSync,
   readdirSync,
   lstatSync,
+  mkdtempSync,
+  rmSync,
   type Dirent,
 } from "fs";
+import { tmpdir } from "os";
 import { join, dirname, relative, resolve, isAbsolute, sep } from "path";
 import {
   CommandResult,
@@ -20,6 +23,8 @@ import {
   UpstreamVerifyCommand,
   UpstreamTempFix,
   UpstreamTempFixRemoveWhen,
+  TempFixAssessment,
+  TempFixVerdict,
   MergeState,
   cmdOk,
   cmdErr,
@@ -201,6 +206,9 @@ function validateConfig(config: UpstreamConfig): string | null {
   if (config.tempFixes !== undefined) {
     const problem = validateTempFixes(config.tempFixes);
     if (problem) return problem;
+  }
+  if (config.verifyTempFixes !== undefined && typeof config.verifyTempFixes !== "boolean") {
+    return `"verifyTempFixes" must be true or false`;
   }
   return null;
 }
@@ -662,6 +670,36 @@ async function git(
   return result.stdout.trim();
 }
 
+/** Like runGit, but writes `input` to the child's stdin. Never throws. */
+async function runGitWithInput(
+  args: string[],
+  projectRoot: string,
+  input: string,
+  opts: { timeout?: number } = {},
+): Promise<GitResult> {
+  return new Promise<GitResult>((done) => {
+    const child = execFile(
+      "git",
+      ["-c", "core.quotepath=off", ...args],
+      { cwd: projectRoot, maxBuffer: GIT_MAX_BUFFER, timeout: opts.timeout ?? 60_000 },
+      (error, stdout, stderr) => {
+        let code = 0;
+        if (error) {
+          code = typeof error.code === "number" ? error.code : -1;
+        }
+        done({
+          code,
+          stdout: String(stdout),
+          stderr: String(stderr) || (error && code === -1 ? error.message : ""),
+        });
+      },
+    );
+    // A child that exits before reading all input raises EPIPE; the exit callback reports it.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+}
+
 /** Runs a git command that was given `-z` and returns the NUL-separated paths. */
 async function gitPaths(args: string[], projectRoot: string): Promise<string[]> {
   const result = await runGit(args, projectRoot);
@@ -916,11 +954,13 @@ export async function upstreamStatus(
     merge_branch?: string;
     policies?: UpstreamPolicies;
     categories?: Record<string, string[]>;
+    verify_temp?: boolean;
   },
   ctx: { projectRoot: string; stream?: GateStream },
 ): Promise<CommandResult> {
   const { projectRoot, stream } = ctx;
   const {
+    verify_temp,
     remote_url,
     remote: remoteArg,
     branch: branchArg,
@@ -1000,6 +1040,25 @@ export async function upstreamStatus(
       }
     }
 
+    let tempFixes: TempFixAssessment[] = [];
+    const registered = tempFixesOf(config);
+    if (registered.length > 0) {
+      try {
+        tempFixes = await assessTempFixes(
+          config,
+          projectRoot,
+          { base: resolved.sha, upstreamSha: resolved.upstreamSha },
+          { runTests: verify_temp === true, timeout: gateTimeout(config), stream },
+        );
+        output += `\n\n` + formatTempFixSection(tempFixes, {
+          testsRequested: verify_temp === true,
+          fixes: registered,
+        });
+      } catch (e: unknown) {
+        output += `\n\n### Temporary Fixes\n\n⚠️ Could not assess temporary fixes: ${e instanceof Error ? e.message : String(e)}\n`;
+      }
+    }
+
     const mergeState = loadMergeState(projectRoot);
     if (mergeState) {
       output += `\n\n### ⚠️ Active Merge in Progress\n`;
@@ -1018,6 +1077,7 @@ export async function upstreamStatus(
       base: resolved.sha,
       baseSource: resolved.source,
       commits: commitLines,
+      tempFixes,
       activeMerge: mergeState
         ? {
             branch: mergeState.branch,
@@ -1914,6 +1974,113 @@ function tailLines(text: string, max: number): string {
     : text;
 }
 
+interface ShellRun {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  spawnError?: Error;
+}
+
+/**
+ * Runs one shell command with a timeout (SIGTERM, then SIGKILL after 2s),
+ * capturing output and optionally streaming it live. Never rejects.
+ */
+function runShellCommand(
+  command: string,
+  opts: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; stream?: GateStream },
+): Promise<ShellRun> {
+  const { cwd, env, timeout, stream } = opts;
+  return new Promise<ShellRun>((resolveRun) => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    // Commands are shell strings by design: they come from the caller or the project's committed config.
+    const child = spawn(command, {
+      cwd,
+      env,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const finish = (res: {
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      spawnError?: Error;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      resolveRun({
+        stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf-8"),
+        code: res.code,
+        signal: res.signal,
+        timedOut,
+        spawnError: res.spawnError,
+      });
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process may have already exited
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process may have already exited
+        }
+      }, 2000);
+      killTimer.unref();
+    }, timeout);
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stream) {
+        stream.stdout.write(buf);
+      }
+      if (stdoutBytes < GIT_MAX_BUFFER) {
+        const remaining = GIT_MAX_BUFFER - stdoutBytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        stdoutChunks.push(slice);
+        stdoutBytes += slice.length;
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stream) {
+        stream.stderr.write(buf);
+      }
+      if (stderrBytes < GIT_MAX_BUFFER) {
+        const remaining = GIT_MAX_BUFFER - stderrBytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      }
+    });
+
+    child.on("error", (spawnError) => {
+      finish({ code: null, signal: null, spawnError });
+    });
+
+    child.on("close", (code, signal) => {
+      finish({ code, signal });
+    });
+  });
+}
+
 type GatePhase = "baseline" | "verify";
 
 /**
@@ -1940,100 +2107,7 @@ async function runGates(opts: {
     }
 
     const startMs = Date.now();
-    const run = await new Promise<{
-      stdout: string;
-      stderr: string;
-      code: number | null;
-      signal: NodeJS.Signals | null;
-      timedOut: boolean;
-      spawnError?: Error;
-    }>((resolveRun) => {
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-      let timedOut = false;
-      let settled = false;
-      let killTimer: NodeJS.Timeout | undefined;
-
-      // Commands are shell strings by design: they come from the caller or the project's committed config.
-      const child = spawn(gate.command, {
-        cwd: projectRoot,
-        env,
-        shell: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      const finish = (res: {
-        code: number | null;
-        signal: NodeJS.Signals | null;
-        spawnError?: Error;
-      }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutTimer);
-        if (killTimer) clearTimeout(killTimer);
-        resolveRun({
-          stdout: Buffer.concat(stdoutChunks).toString("utf-8"),
-          stderr: Buffer.concat(stderrChunks).toString("utf-8"),
-          code: res.code,
-          signal: res.signal,
-          timedOut,
-          spawnError: res.spawnError,
-        });
-      };
-
-      const timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Process may have already exited
-        }
-        killTimer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Process may have already exited
-          }
-        }, 2000);
-        killTimer.unref();
-      }, timeout);
-
-      child.stdout?.on("data", (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (stream) {
-          stream.stdout.write(buf);
-        }
-        if (stdoutBytes < GIT_MAX_BUFFER) {
-          const remaining = GIT_MAX_BUFFER - stdoutBytes;
-          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
-          stdoutChunks.push(slice);
-          stdoutBytes += slice.length;
-        }
-      });
-
-      child.stderr?.on("data", (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (stream) {
-          stream.stderr.write(buf);
-        }
-        if (stderrBytes < GIT_MAX_BUFFER) {
-          const remaining = GIT_MAX_BUFFER - stderrBytes;
-          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
-          stderrChunks.push(slice);
-          stderrBytes += slice.length;
-        }
-      });
-
-      child.on("error", (spawnError) => {
-        finish({ code: null, signal: null, spawnError });
-      });
-
-      child.on("close", (code, signal) => {
-        finish({ code, signal });
-      });
-    });
+    const run = await runShellCommand(gate.command, { cwd: projectRoot, env, timeout, stream });
 
     const durationMs = Date.now() - startMs;
     const { stdout, stderr } = run;
@@ -2211,11 +2285,11 @@ function artifactStatuses(
 }
 
 export async function upstreamVerify(
-  args: { commands?: string[]; fix?: boolean; deps_installed?: boolean },
+  args: { commands?: string[]; fix?: boolean; deps_installed?: boolean; verify_temp?: boolean },
   ctx: { projectRoot: string; stream?: GateStream },
 ): Promise<CommandResult> {
   const { projectRoot, stream } = ctx;
-  const { commands, fix = false, deps_installed } = args;
+  const { commands, fix = false, deps_installed, verify_temp } = args;
 
   const state = loadMergeState(projectRoot);
   const config = loadConfig(projectRoot);
@@ -2284,6 +2358,29 @@ export async function upstreamVerify(
     }
   }
 
+  // Temp-fix verdicts are reported only; they never change allPassed.
+  let tempFixes: TempFixAssessment[] = [];
+  const registered = config ? tempFixesOf(config) : [];
+  if (config && (verify_temp === true || config.verifyTempFixes === true)) {
+    if (registered.length === 0) {
+      output += `### Temporary Fixes\n\nNo temporary fixes registered.\n\n`;
+    } else {
+      try {
+        let range: { base: string; upstreamSha: string };
+        if (state?.base && state.upstreamSha) {
+          range = { base: state.base, upstreamSha: state.upstreamSha };
+        } else {
+          const resolvedBase = await resolveBase(config, projectRoot);
+          range = { base: resolvedBase.sha, upstreamSha: resolvedBase.upstreamSha };
+        }
+        tempFixes = await assessTempFixes(config, projectRoot, range, { runTests: true, timeout, stream });
+        output += formatTempFixSection(tempFixes, { testsRequested: true, fixes: registered }) + `\n`;
+      } catch (e: unknown) {
+        output += `### Temporary Fixes\n\n⚠️ Could not assess temporary fixes: ${e instanceof Error ? e.message : String(e)}\n\n`;
+      }
+    }
+  }
+
   output += `---\n\n`;
   if (unapproved.length > 0) {
     output +=
@@ -2298,6 +2395,7 @@ export async function upstreamVerify(
     allPassed,
     gates: result.results,
     artifacts,
+    tempFixes,
   };
 
   if (!allPassed) {
@@ -2835,6 +2933,394 @@ export async function upstreamTempRemove(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Temporary fix detection (upstream status / upstream verify)
+// ---------------------------------------------------------------------------
+//
+// Reports a verdict per registered fix. Read-only for the project: the
+// optional regression test runs only in a throwaway git worktree, and no code
+// path here removes a registry entry or reverts code in the project.
+
+type TempFixTest = TempFixAssessment["test"];
+
+const EXACT_PATCH_SKIP_DETAIL =
+  "exact patch already upstream; reverting the fix would also remove upstream's identical change, so the test cannot isolate it";
+
+/** Disables hooks for git commands run inside the throwaway worktree. */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
+
+/** `<patch-id> <commit>` pairs for a stream of `commit <sha>` headers followed by diffs. */
+async function patchIdsOf(
+  patch: string,
+  projectRoot: string,
+): Promise<Array<{ patchId: string; sha: string }>> {
+  if (!patch.trim()) return [];
+  const result = await runGitWithInput(["patch-id", "--stable"], projectRoot, patch);
+  if (result.code !== 0) return [];
+  const pairs: Array<{ patchId: string; sha: string }> = [];
+  for (const line of result.stdout.split("\n")) {
+    const [patchId, sha] = line.trim().split(/\s+/);
+    if (patchId && sha) pairs.push({ patchId, sha });
+  }
+  return pairs;
+}
+
+const PATCH_ARGS = ["-p", "--no-color", "--no-ext-diff", "--format=commit %H"];
+
+function shellRunPassed(run: ShellRun): boolean {
+  return !run.timedOut && !run.spawnError && run.code === 0;
+}
+
+function describeShellFailure(run: ShellRun, timeout: number): string {
+  if (run.timedOut) return `timed out after ${timeout}ms`;
+  if (run.spawnError) return run.spawnError.message;
+  return `exit code ${run.code ?? run.signal ?? "unknown"}`;
+}
+
+function firstLine(text: string): string {
+  return text.trim().split("\n")[0] ?? "";
+}
+
+/**
+ * Runs a fix's testCommand on the merge result in a throwaway worktree, first
+ * with the fix (control run) and then with the fix reverted. Never touches
+ * the project's branch, index, working tree, refs, or merge state; the
+ * worktree is always removed.
+ */
+async function runTempFixTest(
+  fix: UpstreamTempFix,
+  projectRoot: string,
+  upstreamSha: string,
+  timeout: number,
+  stream?: GateStream,
+): Promise<TempFixTest> {
+  const command = fix.testCommand ?? "";
+  let commit: string;
+  let trialMerge = false;
+  try {
+    const state = loadMergeState(projectRoot);
+    const mergeHead = await getGitPath("MERGE_HEAD", projectRoot);
+    if (state && existsSync(mergeHead)) {
+      if ((await listConflicts(projectRoot)).length > 0) {
+        return { ran: false, result: "setup-failed", detail: "resolve conflicts first" };
+      }
+      // A dangling commit of the current tracked working tree (the uncommitted merge result).
+      const stash = await runGit(["stash", "create"], projectRoot);
+      if (stash.code !== 0) {
+        return {
+          ran: false,
+          result: "setup-failed",
+          detail: `git stash create failed: ${firstLine(stash.stderr)}`,
+        };
+      }
+      commit = stash.stdout.trim() || (await git(["rev-parse", "HEAD"], projectRoot));
+    } else {
+      commit = await git(["rev-parse", "HEAD"], projectRoot);
+      trialMerge = !(await isAncestor(upstreamSha, commit, projectRoot));
+    }
+  } catch (e: unknown) {
+    return { ran: false, result: "setup-failed", detail: e instanceof Error ? e.message : String(e) };
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), "super-dev-temp-fix-"));
+  let added = false;
+  try {
+    const add = await runGit([...NO_HOOKS, "worktree", "add", "--detach", tmp, commit], projectRoot, {
+      timeout: 300_000,
+    });
+    if (add.code !== 0) {
+      return {
+        ran: false,
+        result: "setup-failed",
+        detail: `git worktree add failed: ${firstLine(add.stderr)}`,
+      };
+    }
+    added = true;
+
+    if (trialMerge) {
+      const merge = await runGit(
+        [
+          ...NO_HOOKS,
+          "-c",
+          "user.name=super-dev",
+          "-c",
+          "user.email=super-dev@localhost",
+          "merge",
+          "--no-ff",
+          "--no-edit",
+          "--no-verify",
+          upstreamSha,
+        ],
+        tmp,
+        { timeout: 300_000 },
+      );
+      if (merge.code !== 0) {
+        return { ran: false, result: "setup-failed", detail: "trial merge with upstream conflicts" };
+      }
+    }
+
+    const env = {
+      ...process.env,
+      SUPER_DEV_UPSTREAM_PHASE: "temp-verify",
+      SUPER_DEV_TEMP_FIX_ID: fix.id,
+      SUPER_DEV_PROJECT_ROOT: projectRoot,
+    };
+
+    stream?.stderr.write(`\n▶ [temp-verify ${fix.id}] with the fix: ${command}\n`);
+    const control = await runShellCommand(command, { cwd: tmp, env, timeout, stream });
+    if (!shellRunPassed(control)) {
+      return {
+        ran: true,
+        result: "fails-with-fix",
+        detail: `test fails even with the fix applied (${describeShellFailure(control, timeout)}), so it cannot show whether the fix is still needed`,
+      };
+    }
+
+    const order = await runGit(["rev-list", "--no-walk", "--topo-order", ...fix.commits], tmp);
+    const shas = order.code === 0 ? order.stdout.split("\n").filter(Boolean) : [];
+    if (shas.length === 0) {
+      return {
+        ran: true,
+        result: "setup-failed",
+        detail: `could not order the fix commits: ${firstLine(order.stderr)}`,
+      };
+    }
+    const revert = await runGit([...NO_HOOKS, "revert", "--no-commit", ...shas], tmp, {
+      timeout: 300_000,
+    });
+    if (revert.code !== 0) {
+      return {
+        ran: true,
+        result: "revert-conflict",
+        detail: `the fix does not revert cleanly on the merge result: ${firstLine(revert.stderr || revert.stdout)}`,
+      };
+    }
+
+    stream?.stderr.write(`\n▶ [temp-verify ${fix.id}] without the fix: ${command}\n`);
+    const without = await runShellCommand(command, { cwd: tmp, env, timeout, stream });
+    if (shellRunPassed(without)) {
+      return {
+        ran: true,
+        result: "passed-without-fix",
+        detail: "test passes with the fix reverted, so upstream no longer needs it",
+      };
+    }
+    return {
+      ran: true,
+      result: "failed-without-fix",
+      detail: `test fails with the fix reverted (${describeShellFailure(without, timeout)}), so the fix is still needed`,
+    };
+  } finally {
+    if (added) await runGit(["worktree", "remove", "--force", tmp], projectRoot);
+    rmSync(tmp, { recursive: true, force: true });
+    await runGit(["worktree", "prune"], projectRoot);
+  }
+}
+
+function resolveTempFixVerdict(input: {
+  test: TempFixTest;
+  missingCommits: boolean;
+  fullPatchMatch: boolean;
+  partialPatchMatch: boolean;
+  referenceLanded: boolean;
+  overlap: boolean;
+}): TempFixVerdict {
+  const { test } = input;
+  if (test.result === "failed-without-fix") return "still-needed";
+  if (test.result === "passed-without-fix") return "obsolete";
+  if (
+    test.result === "revert-conflict" ||
+    test.result === "fails-with-fix" ||
+    test.result === "setup-failed"
+  ) {
+    return "needs-review";
+  }
+  if (input.missingCommits) return "needs-review";
+  if (input.fullPatchMatch) return "obsolete";
+  if (input.referenceLanded) return "likely-obsolete";
+  if (input.overlap || input.partialPatchMatch) return "needs-review";
+  return "unknown";
+}
+
+/**
+ * Assesses every registered temporary fix against upstream changes in
+ * `base..upstreamSha`, cheapest checks first. The regression test runs only
+ * when `opts.runTests` is set and the entry has a testCommand.
+ */
+async function assessTempFixes(
+  config: UpstreamConfig,
+  projectRoot: string,
+  range: { base: string; upstreamSha: string },
+  opts: { runTests: boolean; timeout: number; stream?: GateStream },
+): Promise<TempFixAssessment[]> {
+  const fixes = tempFixesOf(config);
+  if (fixes.length === 0) return [];
+  const { base, upstreamSha } = range;
+  const upstreamLabel = upstreamRefOf(config);
+
+  const diff = await runGit(["diff", "--name-only", "-z", base, upstreamSha], projectRoot);
+  const upstreamFiles = new Set(diff.code === 0 ? diff.stdout.split("\0").filter(Boolean) : []);
+  const upstreamFilesError = diff.code === 0 ? null : firstLine(diff.stderr);
+
+  const upstreamLog = await runGit(
+    ["log", "--no-merges", ...PATCH_ARGS, `${base}..${upstreamSha}`],
+    projectRoot,
+    { timeout: 300_000 },
+  );
+  const upstreamPatchIds = new Map<string, string>();
+  let upstreamCommitCount = 0;
+  if (upstreamLog.code === 0) {
+    const pairs = await patchIdsOf(upstreamLog.stdout, projectRoot);
+    upstreamCommitCount = pairs.length;
+    for (const { patchId, sha } of pairs) {
+      if (!upstreamPatchIds.has(patchId)) upstreamPatchIds.set(patchId, sha);
+    }
+  }
+
+  const assessments: TempFixAssessment[] = [];
+  for (const fix of fixes) {
+    const evidence: string[] = [];
+
+    // (1) Files touched by the fix.
+    const derived = await tempFixFiles(fix.commits, projectRoot);
+    for (const sha of derived.missing) evidence.push(`fix commit ${sha} not found`);
+
+    // (2) File overlap with upstream changes.
+    const overlappingFiles = derived.files.filter((f) => upstreamFiles.has(f));
+    if (upstreamFilesError) {
+      evidence.push(`could not list upstream changes: ${upstreamFilesError}`);
+    } else if (overlappingFiles.length > 0) {
+      evidence.push(`upstream changed ${overlappingFiles.length} file(s) the fix touches: ${overlappingFiles.join(", ")}`);
+    } else {
+      evidence.push("no overlap with upstream changes");
+    }
+
+    // (3) Patch-ID match.
+    const patchIdMatches: { fixSha: string; upstreamSha: string }[] = [];
+    const present = fix.commits.filter((sha) => !derived.missing.includes(sha));
+    for (const sha of present) {
+      const show = await runGit(["show", ...PATCH_ARGS, sha], projectRoot);
+      const ids = show.code === 0 ? await patchIdsOf(show.stdout, projectRoot) : [];
+      const hit = ids.length > 0 ? upstreamPatchIds.get(ids[0].patchId) : undefined;
+      if (hit) patchIdMatches.push({ fixSha: sha, upstreamSha: hit });
+    }
+    const fullPatchMatch =
+      derived.missing.length === 0 &&
+      fix.commits.length > 0 &&
+      patchIdMatches.length === fix.commits.length;
+    const partialPatchMatch = !fullPatchMatch && patchIdMatches.length > 0;
+    const matchList = patchIdMatches.map((m) => `${short(m.fixSha)} -> ${short(m.upstreamSha)}`).join(", ");
+    if (fullPatchMatch) {
+      evidence.push(`exact patch already upstream: ${matchList}`);
+    } else if (partialPatchMatch) {
+      evidence.push(
+        `identical patch upstream for ${patchIdMatches.length} of ${fix.commits.length} fix commit(s): ${matchList}`,
+      );
+    } else {
+      evidence.push(`no identical patch among ${upstreamCommitCount} upstream commit(s)`);
+    }
+
+    // (4) Referenced upstream commit or PR landed.
+    let referenceLanded: TempFixAssessment["referenceLanded"] = null;
+    const removeWhen = fix.removeWhen;
+    const refCommit = removeWhen?.upstreamCommit;
+    if (refCommit) {
+      const sha = isSafeRefName(refCommit) ? await revParseCommit(refCommit, projectRoot) : null;
+      if (!sha) {
+        evidence.push(`referenced upstream commit ${refCommit} not found (not fetched?)`);
+      } else if (await isAncestor(sha, upstreamSha, projectRoot)) {
+        referenceLanded = { kind: "commit", ref: refCommit, upstreamSha: sha };
+        evidence.push(`referenced upstream commit ${refCommit} (${short(sha)}) is in ${upstreamLabel}`);
+      } else {
+        evidence.push(`referenced upstream commit ${refCommit} is not in ${upstreamLabel} yet`);
+      }
+    }
+    const pr = removeWhen?.pr;
+    if (!referenceLanded && typeof pr === "number" && Number.isInteger(pr) && pr > 0) {
+      const n = String(pr);
+      const found = await runGit(
+        [
+          "log",
+          "-1",
+          "--format=%H",
+          "-E",
+          "-i",
+          `--grep=\\(#${n}\\)`,
+          `--grep=(Merge pull request|Merged PR) #${n}([^0-9]|$)`,
+          upstreamSha,
+        ],
+        projectRoot,
+      );
+      const hit = found.code === 0 ? found.stdout.trim() : "";
+      if (hit) {
+        referenceLanded = { kind: "pr", ref: `#${n}`, upstreamSha: hit };
+        evidence.push(`upstream PR #${n} found in ${upstreamLabel} history (commit ${short(hit)})`);
+      } else {
+        evidence.push(`upstream PR #${n} not found in ${upstreamLabel} history`);
+      }
+    }
+
+    // (5) Regression test without the fix.
+    let test: TempFixTest;
+    if (!fix.testCommand) {
+      test = { ran: false, result: "skipped", detail: "no testCommand registered" };
+    } else if (!opts.runTests) {
+      test = { ran: false, result: "skipped", detail: "not requested (run with --verify-temp)" };
+    } else if (fullPatchMatch) {
+      test = { ran: false, result: "skipped", detail: EXACT_PATCH_SKIP_DETAIL };
+    } else if (derived.missing.length > 0) {
+      test = { ran: false, result: "setup-failed", detail: "a fix commit was not found, so it cannot be reverted" };
+    } else {
+      test = await runTempFixTest(fix, projectRoot, upstreamSha, opts.timeout, opts.stream);
+    }
+    evidence.push(`regression test: ${test.result ?? "skipped"}${test.detail ? ` (${test.detail})` : ""}`);
+
+    assessments.push({
+      id: fix.id,
+      verdict: resolveTempFixVerdict({
+        test,
+        missingCommits: derived.missing.length > 0,
+        fullPatchMatch,
+        partialPatchMatch,
+        referenceLanded: referenceLanded !== null,
+        overlap: overlappingFiles.length > 0,
+      }),
+      evidence,
+      files: derived.files,
+      overlappingFiles,
+      patchIdMatches,
+      referenceLanded,
+      test,
+    });
+  }
+  return assessments;
+}
+
+const VERDICT_ICONS: Record<TempFixVerdict, string> = {
+  obsolete: "🗑️",
+  "likely-obsolete": "⚠",
+  "needs-review": "🔍",
+  "still-needed": "📌",
+  unknown: "❔",
+};
+
+/** Markdown `### Temporary Fixes` section for status and verify output. */
+function formatTempFixSection(
+  assessments: TempFixAssessment[],
+  opts: { testsRequested: boolean; fixes: UpstreamTempFix[] },
+): string {
+  let out = `### Temporary Fixes\n\n`;
+  for (const a of assessments) {
+    out += `${VERDICT_ICONS[a.verdict]} ${a.id}: ${a.verdict}\n`;
+    for (const line of a.evidence) out += `    - ${line}\n`;
+  }
+  out += `\nThe CLI never removes temporary fixes or reverts code; you decide. After review, revert or edit the fix's code yourself and run \`super-dev upstream temp remove <id>\`.\n`;
+  if (!opts.testsRequested && opts.fixes.some((f) => f.testCommand)) {
+    out += `💡 Some fixes have a testCommand. Run \`super-dev upstream status --verify-temp\` to run them in a throwaway git worktree with the fix reverted.\n`;
+  }
+  return out;
+}
+
 export {
   matchesGlob,
   loadConfig,
@@ -2850,4 +3336,5 @@ export {
   clearMergeState,
   getSuperDevMergeStatePath,
   getLegacyMergeStatePath,
+  assessTempFixes,
 };
