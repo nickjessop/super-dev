@@ -10,15 +10,18 @@ You are now in upstream merge mode. Guide the user through a safe, informed, sel
 ## CLI Reference
 
 ```bash
-super-dev upstream status [--verbose] [--remote-url <url>] [--base <sha>]
+super-dev upstream status [--verbose] [--remote-url <url>] [--base <sha>] [--verify-temp]
 super-dev upstream status --start-merge [--merge-branch <name>]
 super-dev upstream categorize [--diff-stats]
 super-dev upstream diff <file> [--context <n>]
 super-dev upstream resolve <file> --strategy <ours|theirs|manual> [--stdin | --content-file <path>]
 super-dev upstream resolve-batch --strategy <ours|theirs> [--category <cat>] [--file <path>...]
-super-dev upstream verify [--command <cmd>...] [--deps-installed] [--fix]
+super-dev upstream verify [--command <cmd>...] [--deps-installed] [--fix] [--verify-temp]
 super-dev upstream complete [--message <msg>] [--approve-artifact <path>...] [--merge-to <branch>] [--no-cleanup]
 super-dev upstream abort
+super-dev upstream temp add <id> --reason <text> --commit <sha> [--commit <sha>...] [--upstream-commit <sha>] [--pr <n>] [--issue <ref>] [--version <v>] [--note <text>] [--test-command <cmd>]
+super-dev upstream temp list
+super-dev upstream temp remove <id>
 ```
 
 > Tip: For `--strategy manual`, you can edit the target file natively with your editor/file tools and then run `super-dev upstream resolve <file> --strategy manual` directly, or provide the merged content via `--stdin` or `--content-file <path>`.
@@ -33,6 +36,17 @@ The upstream config is read from the `upstream` key in `.super-dev/config.json` 
 - `verify`: gates for `super-dev upstream verify`, either shell strings or `{ "command", "expect_empty", "expect_output" }`.
 - `baseline`: gates in the same format that `--start-merge` runs on the pre-merge commit before merging anything, for example to capture screenshot baselines. Baselines are captured automatically; you do not run them yourself. Gates see `SUPER_DEV_UPSTREAM_PHASE` set to `baseline` or `verify`.
 - `artifacts`: globs matching the diff artifacts the gates write (for example `test-results/**/*-diff.png`). `super-dev upstream verify` lists them and `super-dev upstream complete` refuses to commit until the user has approved each one.
+- `tempFixes`: registry of temporary local fixes to upstream code, managed with `super-dev upstream temp add|list|remove`. Each entry has `id`, `reason`, `commits` (full fix SHAs; files are derived from them), optional `removeWhen` (`upstreamCommit`, `pr`, `issue`, `version`, `note`), optional `testCommand`, and `addedAt`. Fixes are tracked only here, never with markers in code.
+- `verifyTempFixes`: when `true`, `super-dev upstream verify` also runs the regression test of every temporary fix that has a `testCommand`.
+
+### Registering a temporary fix
+
+When the user patches upstream-owned code as a stopgap (for example, a bug fix that upstream may later ship itself):
+
+1. Commit the fix on its own, then register it: `super-dev upstream temp add <id> --reason "<why>" --commit <sha>`. Add `--upstream-commit <sha>` or `--pr <n>` when the user knows where upstream's real fix lives, and `--issue`, `--version`, or `--note` for other removal conditions.
+2. Strongly encourage a `--test-command` that reproduces the bug and exits `0` when the bug is absent. Without one, the CLI can only report `needs-review`, `likely-obsolete`, or `unknown`, never a confident `still-needed`.
+3. Never add inline marker comments (such as `// temp fix, remove when...`) to code. The registry is the only record.
+4. The test runs in a clean throwaway git worktree. It has no untracked files (such as `node_modules`) unless the command sets them up. `SUPER_DEV_PROJECT_ROOT` points at the real checkout, `SUPER_DEV_TEMP_FIX_ID` holds the fix id, and `SUPER_DEV_UPSTREAM_PHASE` is `temp-verify`.
 
 If there is no config, ask the user for:
 - The upstream repository URL
@@ -50,6 +64,7 @@ Then run `super-dev upstream status --remote-url <url>` to set things up. If a c
    - How many commits behind
    - Key themes (deps updates, new features, bug fixes, breaking changes)
    - Notable files that will change
+   - Temporary fixes: `status` lists each registered fix with a verdict and evidence. These checks are fast and read-only. `--verify-temp` also runs each fix's regression test; it is opt-in because it executes code and can be slow.
 3. Ask: **"Do you want to proceed with the merge? Or would you prefer a partial merge (e.g., deps only)?"**
 
 ### Phase 2: Start Merge
@@ -86,6 +101,7 @@ This is the most critical phase. After conflicts are resolved, you MUST produce 
 1. Run `super-dev upstream categorize --diff-stats`
 2. For EVERY changed file, run `super-dev upstream diff <file>` to read what actually changed
 3. Read the file's current content to understand what the user has customized
+4. If the config has `tempFixes`, run `super-dev upstream status` to get each fix's verdict and evidence. When any fix has a `testCommand`, run `super-dev upstream status --verify-temp` instead, after all conflicts are resolved. The regression test runs on the merge result in a throwaway git worktree: first a control run with the fix applied, then again with the fix commits reverted (`git revert --no-commit`). Git commands in the worktree run with hooks disabled, and the worktree is removed afterwards. The merge branch, its index, and its working tree are never modified.
 
 #### Step 2: Produce the exhaustive review table
 
@@ -118,6 +134,14 @@ Group files by category and present them in tables like this:
 | 51 | `dashboard-demo-charts.tsx` | Destructures & discards `content` prop from ChartTooltip render callback (3 places) — fixes type warning | ✅ **Take** — bug fix |
 | ... | ... | ... | ... |
 
+**🩹 Temporary Fixes (3 fixes)**
+
+| # | Fix | Reason | Verdict & Evidence | Recommendation |
+|---|-----|--------|--------------------|----------------|
+| 52 | `fix-null-deref` | Crash on empty input | 🗑️ `obsolete`: regression test passes with our fix reverted | ✅ **Take** upstream's fix, remove ours |
+| 53 | `pin-date-parse` | Wrong timezone in date parsing | ⚠ `likely-obsolete`: referenced PR #123 found in upstream history; no test registered | ⚠️ **Take BUT...** remove ours only after checking the bug is gone |
+| 54 | `retry-fetch` | Flaky network retries | 📌 `still-needed`: regression test fails with our fix reverted (PR #456 landed, but the bug remains) | ❌ **Keep ours** |
+
 ---
 
 #### Step 3: Use these recommendation markers consistently
@@ -127,6 +151,18 @@ Group files by category and present them in tables like this:
 - ❌ **Keep ours** — we've customized this intentionally
 - 🔍 **Manual review** — needs human judgment, showing both sides
 - ⏭️ **Defer** — skip for now, revisit later
+
+For temporary fixes, map the verdict from `super-dev upstream status` onto these markers and cite the evidence:
+
+| Verdict | Meaning | Recommendation |
+|---------|---------|----------------|
+| 🗑️ `obsolete` | Regression test passes with the fix reverted, or upstream contains the exact patch (patch-ID match) | ✅ **Take** upstream's fix, remove ours |
+| ⚠ `likely-obsolete` | The referenced upstream commit or PR landed, but no test confirms the bug is gone | ⚠️ **Take BUT...** verify before removing |
+| 🔍 `needs-review` | Upstream changed files the fix touches, only some fix commits match, or the test could not run cleanly (revert conflict, test fails even with the fix, trial merge conflict) | 🔍 **Manual review** |
+| 📌 `still-needed` | Regression test fails with the fix reverted | ❌ **Keep ours** |
+| ❔ `unknown` | No evidence either way | 🔍 **Manual review** or ⏭️ **Defer** |
+
+Verdict precedence: the regression test outranks everything. A `still-needed` fix stays even if the referenced PR landed. A revert conflict is `needs-review`, never `obsolete`. An exact patch-ID match stays `obsolete` and skips the test, because reverting the fix would also remove upstream's identical change.
 
 #### Step 4: Present and wait for user decision
 
@@ -139,6 +175,7 @@ After presenting the full table:
    - **Discuss any ⚠️/🔍 items in detail?"**
 3. **DO NOT proceed until the user confirms.** This is the primary decision gate.
 4. Apply the user's decisions using `super-dev upstream resolve <file> --strategy <ours|theirs|manual>` or `super-dev upstream resolve-batch --strategy <ours|theirs> --file <path>...`
+5. For temporary fixes, you recommend with evidence and the user decides. Only after the user explicitly approves removing a fix, remove its code the way the user chose (revert the fix commits or resolve the files) and then run `super-dev upstream temp remove <id>`. That command removes only the registry entry and never reverts code. Never remove a fix on the user's behalf.
 
 #### Step 5: Detect pattern migrations
 
@@ -214,6 +251,7 @@ When recommending resolution strategies, apply these principles:
 - **Any visual difference is a regression until the user approves it.** Never decide a diff is acceptable because you can explain its cause. Show every changed screen to the user, ask for approval of each one, and pass to `--approve-artifact` only the artifacts the user explicitly approved.
 - **If in doubt, keep ours.** It's safer to miss an upstream improvement than to break something that's working.
 - **Track what was skipped.** If the user defers changes, note them so they can be revisited later.
+- **Temporary fixes are never removed automatically and never tracked with inline code markers.** The CLI only reports verdicts; the user decides, and the registry in the config is the only record.
 
 ## Handling Partial Merges
 

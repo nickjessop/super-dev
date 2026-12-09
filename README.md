@@ -215,14 +215,17 @@ Policy-based synchronization and conflict resolution for repositories forked fro
 
 | Subcommand | Description |
 |---|---|
-| `status` | Check commits behind upstream, initialize config (`--remote-url`), or start a merge (`--start-merge`) |
+| `status` | Check commits behind upstream, initialize config (`--remote-url`), start a merge (`--start-merge`), and report temporary fix verdicts (`--verify-temp` also runs their regression tests) |
 | `categorize` | Group changed files by category, conflict status, and path policy (`--diff-stats`) |
 | `diff <file>` | Show conflict markers or upstream diff since merge base (`--context <lines>`) |
 | `resolve <file>` | Resolve a single file with `--strategy <ours\|theirs\|manual>` (`--stdin` or `--content-file <path>`) |
 | `resolve-batch` | Apply `--strategy <ours\|theirs>` by path policy, `--category <name>`, or repeatable `--file <path>` |
-| `verify` | Run configured verification gates with live output streaming (`--command <cmd>...`, `--deps-installed`, `--fix`) and list diff artifacts |
+| `verify` | Run configured verification gates with live output streaming (`--command <cmd>...`, `--deps-installed`, `--fix`, `--verify-temp`) and list diff artifacts |
 | `complete` | Commit tracked files on the merge branch (`--message`, `--merge-to <branch>`, `--no-cleanup`, `--approve-artifact <path>...`) |
 | `abort` | Abort the in-progress merge, restore the previous branch, and clean up merge state |
+| `temp add <id>` | Register a temporary local fix to upstream code (`--reason <text>`, repeatable `--commit <sha>`, `--upstream-commit <sha>`, `--pr <n>`, `--issue <ref>`, `--version <v>`, `--note <text>`, strongly recommended `--test-command <cmd>`) |
+| `temp list` | List registered temporary fixes with the files derived from their commits |
+| `temp remove <id>` | Remove a fix from the registry only; the code in its commits is not reverted |
 
 ```bash
 super-dev upstream status --remote-url https://github.com/org/template.git
@@ -234,6 +237,9 @@ super-dev upstream diff src/app.ts --context 10
 super-dev upstream resolve src/app.ts --strategy manual
 super-dev upstream verify
 super-dev upstream complete --merge-to main --approve-artifact test-results/home-diff.png
+super-dev upstream temp add fix-null-deref --reason "Crash on empty input" --commit abc1234 --pr 123 --test-command "npm test -- null-deref"
+super-dev upstream status --verify-temp
+super-dev upstream temp remove fix-null-deref
 ```
 
 ---
@@ -401,6 +407,37 @@ Key config options:
 - **`artifacts`**: Relative glob(s) starting with a fixed directory (e.g. `test-results/**/*-diff.png`). `super-dev upstream verify` lists every matching artifact with its approval status, and `super-dev upstream complete` refuses to commit until each artifact's content hash is explicitly approved via `--approve-artifact`.
 - **`migrationsDir` & `reTimestampMigrations`**: Defaults to `supabase/migrations` and `true`, dynamically re-timestamping upstream SQL migrations to prevent chronological CI/CD errors.
 - **`categories`**: Glob-based file categories for grouped conflict resolution (`resolve-batch --category`).
+- **`tempFixes`**: Registry of temporary local fixes to upstream code that upstream may later fix itself, managed with `super-dev upstream temp add|list|remove`. Tracking is registry-only: nothing is ever written into source files. Each entry stores `id`, `reason`, `commits` (full fix SHAs; files are derived from them), optional `removeWhen` (`upstreamCommit`, `pr`, `issue`, `version`, `note`), optional `testCommand` (exit `0` when the bug is absent), and `addedAt`.
+- **`verifyTempFixes`**: When `true`, `super-dev upstream verify` also runs the regression test of every temporary fix that has a `testCommand`. Verdicts never change the gate result.
+
+```json
+{
+  "upstream": {
+    "tempFixes": [
+      {
+        "id": "fix-null-deref",
+        "reason": "Crash on empty input",
+        "commits": ["3f9c2a1d0b7e4c5a8f6d2e1b0a9c8d7e6f5a4b3c"],
+        "removeWhen": { "pr": 123, "note": "Upstream fix expected in v2.4" },
+        "testCommand": "npm test -- null-deref",
+        "addedAt": "2025-01-15T10:00:00.000Z"
+      }
+    ],
+    "verifyTempFixes": true
+  }
+}
+```
+
+`super-dev upstream status` assesses each temporary fix against incoming upstream changes, cheapest check first, and lists a verdict with evidence (`tempFixes` in `--json`):
+
+| Check | Runs | Result |
+|---|---|---|
+| File overlap | Always | Upstream changed files the fix touches: `needs-review` |
+| Patch-ID match | Always | Every fix commit's exact patch is upstream: `obsolete` |
+| Referenced commit/PR landed | When `removeWhen.upstreamCommit` or `removeWhen.pr` is set | Commit is an ancestor of upstream, or the PR number appears in upstream history: `likely-obsolete` |
+| Regression test without the fix | Opt-in via `--verify-temp` or `verifyTempFixes` | Passes with the fix reverted: `obsolete`; fails: `still-needed` |
+
+The regression test outranks every other check, so a `still-needed` fix stays even if its referenced PR landed. With no evidence the verdict is `unknown`. The test runs on the merge result in a throwaway `git worktree`: a control run with the fix applied, then `git revert --no-commit` of the fix commits and a second run. A failing control run, a revert conflict, or a trial merge conflict gives `needs-review`, never `obsolete`. An exact patch-ID match skips the test and stays `obsolete`. Git commands in the worktree run with hooks disabled, and the worktree has no untracked files such as `node_modules`. The command sees `SUPER_DEV_UPSTREAM_PHASE=temp-verify`, `SUPER_DEV_TEMP_FIX_ID`, and `SUPER_DEV_PROJECT_ROOT`. The merge branch is never modified. The CLI only reports: removing a fix is always the user's decision, followed by `super-dev upstream temp remove <id>`.
 
 ### Architecture Viewer (`arch_view` / `/arch`)
 
