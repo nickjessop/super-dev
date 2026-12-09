@@ -27,4 +27,4 @@ Super Dev is a **CLI-first workflow toolkit + Agent Skills library + lean MCP se
 
 ## Git Conventions
 - Conventional commits: `feat(scope):`, `fix(scope):`, `docs:`, `chore:`.
-- Never commit `dist/`, `.specs/`, `node_modules/`, or `.zed/`.
+- Never commit `dist/`, `.specs/`, `node_modules/`, `.zed/`, or `.agents/`.

@@ -3,5 +3,6 @@ dist/
 .specs/
 .DS_Store
 .zed/
+.agents/
 *.log
 .upstream-merge-state.json
