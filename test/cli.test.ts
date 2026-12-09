@@ -696,6 +696,88 @@ describe("thread CLI missing-DB behavior", () => {
 // ===========================================================================
 
 describe("upstream CLI & live gate streaming", () => {
+  test("upstream temp add/list/remove via CLI with --json and exit codes", () => {
+    const { root, cleanup } = createTempDir("super-dev-cli-temp-");
+    try {
+      initGitRepo(root);
+      mkdirSync(join(root, ".super-dev"), { recursive: true });
+      writeFileSync(
+        join(root, ".super-dev", "config.json"),
+        JSON.stringify({ upstream: { _comment: "keep", remote: "upstream", branch: "main" } }, null, 2) + "\n",
+        "utf-8",
+      );
+      commitFiles(root, { "README.md": "# test\n" }, "init");
+      const fixSha = commitFiles(root, { "src/fix.js": "fixed\n" }, "fix");
+
+      const added = runCli([
+        "--cwd", root, "upstream", "temp", "add", "fix-1",
+        "--reason", "Crash", "--commit", fixSha, "--pr", "42", "--json",
+      ]);
+      assert.equal(added.status, 0, added.stderr);
+      const payload = parseJsonStdout(added);
+      assert.equal(payload.ok, true);
+      assert.equal((payload.tempFix as { id: string; commits: string[] }).id, "fix-1");
+      assert.deepEqual((payload.tempFix as { commits: string[] }).commits, [fixSha]);
+      assert.deepEqual(payload.warnings, ["NO_TEST_COMMAND"]);
+      assert.deepEqual(payload.files, ["src/fix.js"]);
+
+      const config = JSON.parse(readFileSync(join(root, ".super-dev", "config.json"), "utf-8"));
+      assert.equal(config.upstream._comment, "keep");
+      assert.equal(config.upstream.tempFixes[0].removeWhen.pr, 42);
+
+      const dup = runCli(["--cwd", root, "upstream", "temp", "add", "fix-1", "--reason", "x", "--commit", fixSha, "--json"]);
+      assert.equal(dup.status, 1);
+      assert.equal(parseJsonStdout(dup).code, "TEMP_FIX_EXISTS");
+
+      const listed = runCli(["--cwd", root, "upstream", "temp", "list"]);
+      assert.equal(listed.status, 0, listed.stderr);
+      assert.match(listed.stdout, /fix-1/);
+      assert.match(listed.stdout, /src\/fix\.js/);
+
+      const removed = runCli(["--cwd", root, "upstream", "temp", "remove", "fix-1", "--json"]);
+      assert.equal(removed.status, 0, removed.stderr);
+      assert.equal((parseJsonStdout(removed).removed as { id: string }).id, "fix-1");
+
+      const unknown = runCli(["--cwd", root, "upstream", "temp", "remove", "fix-1", "--json"]);
+      assert.equal(unknown.status, 1);
+      assert.equal(parseJsonStdout(unknown).code, "TEMP_FIX_NOT_FOUND");
+
+      const missingCommit = runCli(["--cwd", root, "upstream", "temp", "add", "fix-2", "--reason", "x"]);
+      assert.equal(missingCommit.status, 2);
+      assert.match(missingCommit.stderr, /--commit/);
+
+      const missingReason = runCli(["--cwd", root, "upstream", "temp", "add", "fix-2", "--commit", fixSha]);
+      assert.equal(missingReason.status, 2);
+
+      const badPr = runCli(["--cwd", root, "upstream", "temp", "add", "fix-2", "--reason", "x", "--commit", fixSha, "--pr", "0"]);
+      assert.equal(badPr.status, 2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("upstream temp without an action exits 2 and help exits 0", () => {
+    const noAction = runCli(["upstream", "temp"]);
+    assert.equal(noAction.status, 2);
+    assert.match(noAction.stderr, /super-dev upstream temp/);
+
+    const unknownAction = runCli(["upstream", "temp", "frob"]);
+    assert.equal(unknownAction.status, 2);
+
+    const help = runCli(["upstream", "temp", "--help"]);
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /super-dev upstream temp/);
+
+    const addHelp = runCli(["upstream", "temp", "add", "--help"]);
+    assert.equal(addHelp.status, 0, addHelp.stderr);
+    assert.match(addHelp.stdout, /super-dev upstream temp add/);
+    assert.match(addHelp.stdout, /Strongly recommended/);
+    assert.match(addHelp.stdout, /worktree/);
+
+    const topHelp = runCli(["upstream", "--help"]);
+    assert.match(topHelp.stdout, /temp/);
+  });
+
   test("conflicting resolve flags exit 2", () => {
     const res1 = runCli(["upstream", "resolve", "foo.txt", "--strategy", "ours", "--stdin"]);
     assert.equal(res1.status, 2);

@@ -13,6 +13,9 @@ import {
   upstreamVerify,
   upstreamComplete,
   upstreamAbort,
+  upstreamTempAdd,
+  upstreamTempList,
+  upstreamTempRemove,
   loadConfig,
   loadMergeState,
   getEffectivePolicies,
@@ -1049,4 +1052,237 @@ test("committed .super-dev/config.json and .super-dev/.gitignore keep git status
   } finally {
     cleanup();
   }
+});
+
+// ---------------------------------------------------------------------------
+// Temporary fixes registry (temp add / list / remove)
+// ---------------------------------------------------------------------------
+
+interface TempFixFixture {
+  repo: string;
+  fixSha: string;
+  configPath: string;
+  cleanup: () => void;
+}
+
+function buildTempFixFixture(): TempFixFixture {
+  const { root, cleanup } = tempDir();
+  const repo = join(root, "repo");
+  initRepo(repo);
+  commitFiles(
+    repo,
+    {
+      ".super-dev/config.json":
+        JSON.stringify(
+          {
+            upstream: {
+              _comment: "Hand-written.",
+              remote: "upstream",
+              branch: "main",
+              paths: [{ path: "db/**", policy: "ours" }],
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+      ".super-dev/.gitignore": SUPER_DEV_GITIGNORE_ENTRIES.join("\n") + "\n",
+      "lib/vendor.js": "export const x = null.y;\n",
+    },
+    "init",
+  );
+  const fixSha = commitFiles(
+    repo,
+    { "lib/vendor.js": "export const x = null?.y;\n", "lib/other.js": "export {};\n" },
+    "fix: guard vendor null deref",
+  );
+  return { repo, fixSha, configPath: join(repo, ".super-dev", "config.json"), cleanup };
+}
+
+function readUpstreamSection(configPath: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(configPath, "utf-8")).upstream as Record<string, unknown>;
+}
+
+test("temp add stores full SHAs and addedAt and preserves other upstream keys", async () => {
+  const { repo, fixSha, configPath, cleanup } = buildTempFixFixture();
+  try {
+    const res = await upstreamTempAdd(
+      {
+        id: "vendor-null",
+        reason: "Vendor crashes on null",
+        commits: [fixSha.slice(0, 8), fixSha],
+        pr: 123,
+        upstream_commit: "deadbeef",
+        test_command: "node test/null.js",
+      },
+      { projectRoot: repo },
+    );
+    assert.equal(res.ok, true, res.text);
+    assert.deepEqual(res.data?.warnings, []);
+    assert.deepEqual(res.data?.files, ["lib/other.js", "lib/vendor.js"]);
+
+    const upstream = readUpstreamSection(configPath);
+    assert.equal(upstream._comment, "Hand-written.");
+    assert.deepEqual(upstream.paths, [{ path: "db/**", policy: "ours" }]);
+    const fixes = upstream.tempFixes as Array<Record<string, unknown>>;
+    assert.equal(fixes.length, 1);
+    assert.equal(fixes[0].id, "vendor-null");
+    assert.deepEqual(fixes[0].commits, [fixSha], "full SHA, deduplicated");
+    assert.deepEqual(fixes[0].removeWhen, { upstreamCommit: "deadbeef", pr: 123 });
+    assert.equal(fixes[0].testCommand, "node test/null.js");
+    assert.ok(!Number.isNaN(Date.parse(String(fixes[0].addedAt))));
+    assert.equal(validateConfig(normalizeConfig(upstream)), null);
+    assert.equal(readFileSync(join(repo, "lib", "vendor.js"), "utf-8"), "export const x = null?.y;\n");
+  } finally {
+    cleanup();
+  }
+});
+
+test("temp add without a test command succeeds with a NO_TEST_COMMAND warning", async () => {
+  const { repo, fixSha, cleanup } = buildTempFixFixture();
+  try {
+    const res = await upstreamTempAdd(
+      { id: "no-test", reason: "Bug", commits: [fixSha] },
+      { projectRoot: repo },
+    );
+    assert.equal(res.ok, true, res.text);
+    assert.deepEqual(res.data?.warnings, ["NO_TEST_COMMAND"]);
+    assert.match(res.text, /No --test-command given/);
+    assert.match(res.text, /temp remove no-test/);
+    assert.match(res.text, /--test-command/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("temp add rejects duplicate ids, unknown commits, and invalid ids", async () => {
+  const { repo, fixSha, configPath, cleanup } = buildTempFixFixture();
+  try {
+    const first = await upstreamTempAdd({ id: "dup", reason: "Bug", commits: [fixSha] }, { projectRoot: repo });
+    assert.equal(first.ok, true, first.text);
+
+    const dup = await upstreamTempAdd({ id: "dup", reason: "Bug", commits: [fixSha] }, { projectRoot: repo });
+    assert.equal(dup.ok, false);
+    assert.equal(dup.errorCode, "TEMP_FIX_EXISTS");
+    assert.equal(dup.exitCode, 1);
+
+    const missing = await upstreamTempAdd(
+      { id: "other", reason: "Bug", commits: ["0123456789abcdef0123456789abcdef01234567"] },
+      { projectRoot: repo },
+    );
+    assert.equal(missing.errorCode, "COMMIT_NOT_FOUND");
+    assert.equal(missing.exitCode, 1);
+
+    for (const id of ["", "-bad", "has space", "a/b"]) {
+      const bad = await upstreamTempAdd({ id, reason: "Bug", commits: [fixSha] }, { projectRoot: repo });
+      assert.equal(bad.errorCode, "INVALID_ARGUMENT", `id ${JSON.stringify(id)}`);
+      assert.equal(bad.exitCode, 2);
+    }
+    const noReason = await upstreamTempAdd({ id: "x", reason: " ", commits: [fixSha] }, { projectRoot: repo });
+    assert.equal(noReason.errorCode, "INVALID_ARGUMENT");
+    const noCommits = await upstreamTempAdd({ id: "x", reason: "Bug", commits: [] }, { projectRoot: repo });
+    assert.equal(noCommits.errorCode, "INVALID_ARGUMENT");
+
+    const fixes = readUpstreamSection(configPath).tempFixes as unknown[];
+    assert.equal(fixes.length, 1, "failed adds leave the registry untouched");
+  } finally {
+    cleanup();
+  }
+});
+
+test("temp commands report CONFIG_NOT_FOUND without an upstream config", async () => {
+  const { root, cleanup } = tempDir();
+  try {
+    initRepo(root);
+    commitFiles(root, { "a.txt": "a\n" }, "init");
+    const res = await upstreamTempList({}, { projectRoot: root });
+    assert.equal(res.errorCode, "CONFIG_NOT_FOUND");
+    assert.equal(res.exitCode, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("temp list shows derived files and marks commits that no longer resolve", async () => {
+  const { repo, fixSha, configPath, cleanup } = buildTempFixFixture();
+  try {
+    const empty = await upstreamTempList({}, { projectRoot: repo });
+    assert.equal(empty.ok, true);
+    assert.deepEqual(empty.data?.tempFixes, []);
+    assert.match(empty.text, /temp add/);
+
+    await upstreamTempAdd({ id: "vendor-null", reason: "Bug", commits: [fixSha] }, { projectRoot: repo });
+    const upstream = readUpstreamSection(configPath);
+    (upstream.tempFixes as unknown[]).push({
+      id: "gone",
+      reason: "Commit was rewritten",
+      commits: ["0123456789abcdef0123456789abcdef01234567"],
+    });
+    writeFileSync(configPath, JSON.stringify({ upstream }, null, 2) + "\n");
+
+    const res = await upstreamTempList({}, { projectRoot: repo });
+    assert.equal(res.ok, true, res.text);
+    const listed = res.data?.tempFixes as Array<{ id: string; files: string[] }>;
+    assert.deepEqual(listed.map((f) => f.id), ["vendor-null", "gone"]);
+    assert.deepEqual(listed[0].files, ["lib/other.js", "lib/vendor.js"]);
+    assert.deepEqual(listed[1].files, []);
+    assert.match(res.text, /lib\/vendor\.js/);
+    assert.match(res.text, /\(missing\)/);
+    assert.match(res.text, /Test command: none/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("temp remove deletes only the registry entry and touches no other file", async () => {
+  const { repo, fixSha, configPath, cleanup } = buildTempFixFixture();
+  try {
+    const added = await upstreamTempAdd({ id: "vendor-null", reason: "Bug", commits: [fixSha] }, { projectRoot: repo });
+    assert.equal(added.ok, true, added.text);
+    g(repo, "add", "-A");
+    g(repo, "commit", "-q", "-m", "register temp fix");
+    const head = g(repo, "rev-parse", "HEAD");
+    const vendorBefore = readFileSync(join(repo, "lib", "vendor.js"), "utf-8");
+
+    const res = await upstreamTempRemove({ id: "vendor-null" }, { projectRoot: repo });
+    assert.equal(res.ok, true, res.text);
+    assert.match(res.text, /NOT reverted/);
+    assert.equal((res.data?.removed as { id: string }).id, "vendor-null");
+
+    assert.equal(g(repo, "status", "--porcelain"), "M .super-dev/config.json");
+    assert.equal(g(repo, "rev-parse", "HEAD"), head);
+    assert.equal(readFileSync(join(repo, "lib", "vendor.js"), "utf-8"), vendorBefore);
+    const upstream = readUpstreamSection(configPath);
+    assert.deepEqual(upstream.tempFixes, []);
+    assert.equal(upstream._comment, "Hand-written.");
+
+    const unknown = await upstreamTempRemove({ id: "vendor-null" }, { projectRoot: repo });
+    assert.equal(unknown.errorCode, "TEMP_FIX_NOT_FOUND");
+    assert.equal(unknown.exitCode, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test("validateConfig rejects malformed tempFixes entries", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const good = { id: "a", reason: "r", commits: [sha] };
+  assert.equal(validateConfig(normalizeConfig({ tempFixes: [good] })), null);
+  assert.equal(
+    validateConfig(normalizeConfig({ tempFixes: [{ ...good, removeWhen: { pr: 7, upstreamCommit: "abc123" } }] })),
+    null,
+  );
+  assert.match(validateConfig(normalizeConfig({ tempFixes: {} })) ?? "", /"tempFixes" must be an array/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ id: "a", reason: "r" }] })) ?? "", /"commits"/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, commits: [] }] })) ?? "", /"commits"/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, commits: ["--upload-pack=x"] }] })) ?? "", /"commits"/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [good, good] })) ?? "", /duplicate id/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, id: "-x" }] })) ?? "", /"id"/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, reason: "" }] })) ?? "", /"reason"/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, removeWhen: { pr: 1.5 } }] })) ?? "", /removeWhen\.pr/);
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, removeWhen: { pr: 0 } }] })) ?? "", /removeWhen\.pr/);
+  assert.match(
+    validateConfig(normalizeConfig({ tempFixes: [{ ...good, removeWhen: { upstreamCommit: "a..b" } }] })) ?? "",
+    /removeWhen\.upstreamCommit/,
+  );
+  assert.match(validateConfig(normalizeConfig({ tempFixes: [{ ...good, testCommand: 5 }] })) ?? "", /testCommand/);
 });

@@ -18,6 +18,8 @@ import {
   UpstreamPolicies,
   UpstreamPathRule,
   UpstreamVerifyCommand,
+  UpstreamTempFix,
+  UpstreamTempFixRemoveWhen,
   MergeState,
   cmdOk,
   cmdErr,
@@ -195,6 +197,64 @@ function validateConfig(config: UpstreamConfig): string | null {
   if (config.artifacts !== undefined) {
     const problem = validateArtifacts(config.artifacts);
     if (problem) return problem;
+  }
+  if (config.tempFixes !== undefined) {
+    const problem = validateTempFixes(config.tempFixes);
+    if (problem) return problem;
+  }
+  return null;
+}
+
+const TEMP_FIX_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+/** Returns a human-readable problem with a `tempFixes` value, or null when it is usable. */
+function validateTempFixes(value: unknown): string | null {
+  if (!Array.isArray(value)) return `"tempFixes" must be an array`;
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!isRecord(entry)) {
+      return `every "tempFixes" entry must be an object; got ${JSON.stringify(entry)}`;
+    }
+    const id = entry.id;
+    if (typeof id !== "string" || !TEMP_FIX_ID_RE.test(id)) {
+      return `every "tempFixes" entry needs an "id" of letters, digits, ".", "_" or "-" (starting with a letter or digit); got ${JSON.stringify(id)}`;
+    }
+    if (seen.has(id)) return `"tempFixes" has a duplicate id: ${JSON.stringify(id)}`;
+    seen.add(id);
+    if (typeof entry.reason !== "string" || entry.reason.trim() === "") {
+      return `"tempFixes" entry ${JSON.stringify(id)} needs a non-empty string "reason"`;
+    }
+    const commits = entry.commits;
+    if (
+      !Array.isArray(commits) ||
+      commits.length === 0 ||
+      !commits.every((c) => typeof c === "string" && isSafeRefName(c))
+    ) {
+      return `"tempFixes" entry ${JSON.stringify(id)} needs a non-empty "commits" array of commit SHAs; got ${JSON.stringify(commits)}`;
+    }
+    if (entry.testCommand !== undefined && typeof entry.testCommand !== "string") {
+      return `"tempFixes" entry ${JSON.stringify(id)} has a non-string "testCommand"`;
+    }
+    if (entry.removeWhen !== undefined) {
+      const rw = entry.removeWhen;
+      if (!isRecord(rw)) {
+        return `"tempFixes" entry ${JSON.stringify(id)} has a "removeWhen" that is not an object`;
+      }
+      if (
+        rw.upstreamCommit !== undefined &&
+        (typeof rw.upstreamCommit !== "string" || !isSafeRefName(rw.upstreamCommit))
+      ) {
+        return `"tempFixes" entry ${JSON.stringify(id)} has an invalid "removeWhen.upstreamCommit": ${JSON.stringify(rw.upstreamCommit)}`;
+      }
+      if (rw.pr !== undefined && !(typeof rw.pr === "number" && Number.isInteger(rw.pr) && rw.pr > 0)) {
+        return `"tempFixes" entry ${JSON.stringify(id)} has a "removeWhen.pr" that is not a positive integer: ${JSON.stringify(rw.pr)}`;
+      }
+      for (const key of ["issue", "version", "note"] as const) {
+        if (rw[key] !== undefined && typeof rw[key] !== "string") {
+          return `"tempFixes" entry ${JSON.stringify(id)} has a non-string "removeWhen.${key}"`;
+        }
+      }
+    }
   }
   return null;
 }
@@ -2508,6 +2568,271 @@ export async function upstreamAbort(
       "GIT_ERROR",
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// Temporary fixes (config tempFixes)
+// ---------------------------------------------------------------------------
+//
+// Registry-only tracking of local fixes to upstream code. These functions
+// read and write the config file and nothing else: they never touch source
+// files, never write markers, and never revert code.
+
+interface TempFixFiles {
+  files: string[];
+  /** Stored commits that no longer resolve in this repository. */
+  missing: string[];
+}
+
+/** Derives the files a fix touches from its commits. Never fails on a missing commit. */
+async function tempFixFiles(commits: string[], projectRoot: string): Promise<TempFixFiles> {
+  const files = new Set<string>();
+  const missing: string[] = [];
+  for (const sha of commits) {
+    if (!isSafeRefName(sha) || !(await revParseCommit(sha, projectRoot))) {
+      missing.push(sha);
+      continue;
+    }
+    const result = await runGit(
+      ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", sha],
+      projectRoot,
+    );
+    if (result.code !== 0) {
+      missing.push(sha);
+      continue;
+    }
+    for (const file of result.stdout.split("\0").filter(Boolean)) files.add(file);
+  }
+  return { files: [...files].sort(), missing };
+}
+
+function tempFixesOf(config: UpstreamConfig): UpstreamTempFix[] {
+  return Array.isArray(config.tempFixes) ? config.tempFixes : [];
+}
+
+function describeRemoveWhen(removeWhen: UpstreamTempFixRemoveWhen | undefined): string[] {
+  if (!removeWhen) return [];
+  const lines: string[] = [];
+  if (removeWhen.upstreamCommit) lines.push(`upstream commit ${removeWhen.upstreamCommit}`);
+  if (removeWhen.pr !== undefined) lines.push(`upstream PR #${removeWhen.pr}`);
+  if (removeWhen.issue) lines.push(`issue ${removeWhen.issue}`);
+  if (removeWhen.version) lines.push(`version ${removeWhen.version}`);
+  if (removeWhen.note) lines.push(`note: ${removeWhen.note}`);
+  return lines;
+}
+
+const NO_TEST_COMMAND_WARNING = "NO_TEST_COMMAND";
+
+export async function upstreamTempAdd(
+  args: {
+    id: string;
+    reason: string;
+    commits: string[];
+    upstream_commit?: string;
+    pr?: number;
+    issue?: string;
+    version?: string;
+    note?: string;
+    test_command?: string;
+  },
+  ctx: { projectRoot: string },
+): Promise<CommandResult> {
+  const { projectRoot } = ctx;
+  const id = typeof args.id === "string" ? args.id : "";
+  if (!TEMP_FIX_ID_RE.test(id)) {
+    return cmdErr(
+      `Invalid temporary fix id ${JSON.stringify(id)}: use letters, digits, ".", "_" or "-", starting with a letter or digit.`,
+      "INVALID_ARGUMENT",
+      2,
+    );
+  }
+  const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+  if (!reason) {
+    return cmdErr("A non-empty --reason is required.", "INVALID_ARGUMENT", 2);
+  }
+  const commitRefs = Array.isArray(args.commits) ? args.commits : [];
+  if (commitRefs.length === 0) {
+    return cmdErr("At least one --commit <sha> is required.", "INVALID_ARGUMENT", 2);
+  }
+  for (const ref of commitRefs) {
+    if (typeof ref !== "string" || !isSafeRefName(ref)) {
+      return cmdErr(`Invalid commit ref: ${JSON.stringify(ref)}`, "INVALID_ARGUMENT", 2);
+    }
+  }
+  if (args.upstream_commit !== undefined && !isSafeRefName(args.upstream_commit)) {
+    return cmdErr(
+      `Invalid --upstream-commit: ${JSON.stringify(args.upstream_commit)}`,
+      "INVALID_ARGUMENT",
+      2,
+    );
+  }
+  if (args.pr !== undefined && !(Number.isInteger(args.pr) && args.pr > 0)) {
+    return cmdErr(`--pr must be a positive integer, got ${JSON.stringify(args.pr)}`, "INVALID_ARGUMENT", 2);
+  }
+  const testCommand =
+    typeof args.test_command === "string" && args.test_command.trim() !== ""
+      ? args.test_command
+      : undefined;
+
+  const loaded = requireConfig(projectRoot);
+  if ("error" in loaded) return loaded.error;
+  const existing = tempFixesOf(loaded.config);
+  if (existing.some((fix) => fix.id === id)) {
+    return cmdErr(
+      `A temporary fix with id "${id}" already exists. Run \`super-dev upstream temp remove ${id}\` first to replace it.`,
+      "TEMP_FIX_EXISTS",
+    );
+  }
+
+  const commits: string[] = [];
+  for (const ref of commitRefs) {
+    const sha = await revParseCommit(ref, projectRoot);
+    if (!sha) {
+      return cmdErr(`Commit not found: ${ref}`, "COMMIT_NOT_FOUND");
+    }
+    if (!commits.includes(sha)) commits.push(sha);
+  }
+
+  const removeWhen = withoutUndefined({
+    upstreamCommit: args.upstream_commit,
+    pr: args.pr,
+    issue: args.issue || undefined,
+    version: args.version || undefined,
+    note: args.note || undefined,
+  }) as UpstreamTempFixRemoveWhen;
+
+  const tempFix: UpstreamTempFix = withoutUndefined({
+    id,
+    reason,
+    commits,
+    removeWhen: Object.keys(removeWhen).length > 0 ? removeWhen : undefined,
+    testCommand,
+    addedAt: new Date().toISOString(),
+  }) as UpstreamTempFix;
+
+  let written: string;
+  try {
+    written = saveConfig(projectRoot, { tempFixes: [...existing, tempFix] });
+  } catch (e: unknown) {
+    return cmdErr(
+      `Failed to save upstream config: ${e instanceof Error ? e.message : String(e)}`,
+      "CONFIG_WRITE_ERROR",
+    );
+  }
+
+  let files: string[] = [];
+  try {
+    files = (await tempFixFiles(commits, projectRoot)).files;
+  } catch {
+    files = [];
+  }
+
+  const warnings: string[] = [];
+  const lines = [
+    `## Temporary fix registered: ${id}`,
+    "",
+    `Reason: ${reason}`,
+    `Commits: ${commits.join(", ")}`,
+    `Files (derived from the commits): ${files.length > 0 ? files.join(", ") : "none"}`,
+  ];
+  const conditions = describeRemoveWhen(tempFix.removeWhen);
+  if (conditions.length > 0) lines.push(`Remove when: ${conditions.join("; ")}`);
+  lines.push(`Test command: ${testCommand ?? "none"}`);
+  lines.push(`Saved to ${written}. No source files were modified.`);
+
+  if (!testCommand) {
+    warnings.push(NO_TEST_COMMAND_WARNING);
+    lines.push(
+      "",
+      "⚠️ No --test-command given. Without a regression test that reproduces the bug, `super-dev upstream status` can only report `needs-review`, `likely-obsolete`, or `unknown` for this fix, never a confident `still-needed`.",
+      "To add one, re-register the fix:",
+      `  super-dev upstream temp remove ${id}`,
+      `  super-dev upstream temp add ${id} --reason <text> ${commits.map((c) => `--commit ${short(c)}`).join(" ")} --test-command "<cmd that exits 0 when the bug is absent>"`,
+    );
+  }
+
+  return cmdOk(lines.join("\n"), { tempFix, files, warnings });
+}
+
+export async function upstreamTempList(
+  _args: Record<string, unknown>,
+  ctx: { projectRoot: string },
+): Promise<CommandResult> {
+  const { projectRoot } = ctx;
+  const loaded = requireConfig(projectRoot);
+  if ("error" in loaded) return loaded.error;
+  const fixes = tempFixesOf(loaded.config);
+
+  if (fixes.length === 0) {
+    return cmdOk(
+      "No temporary fixes registered. Use `super-dev upstream temp add <id> --reason <text> --commit <sha> --test-command <cmd>` to register one.",
+      { tempFixes: [] },
+    );
+  }
+
+  const listed: Array<UpstreamTempFix & { files: string[]; missingCommits: string[] }> = [];
+  const lines = [`## Temporary fixes (${fixes.length})`];
+  for (const fix of fixes) {
+    let derived: TempFixFiles;
+    try {
+      derived = await tempFixFiles(fix.commits, projectRoot);
+    } catch {
+      derived = { files: [], missing: [...fix.commits] };
+    }
+    listed.push({ ...fix, files: derived.files, missingCommits: derived.missing });
+
+    const shas = fix.commits
+      .map((c) => (derived.missing.includes(c) ? `${short(c)} (missing)` : short(c)))
+      .join(", ");
+    lines.push("", `### ${fix.id}`, `Reason: ${fix.reason}`, `Commits: ${shas}`);
+    lines.push(`Files: ${derived.files.length > 0 ? derived.files.join(", ") : "none"}`);
+    const conditions = describeRemoveWhen(fix.removeWhen);
+    if (conditions.length > 0) lines.push(`Remove when: ${conditions.join("; ")}`);
+    lines.push(
+      fix.testCommand
+        ? `Test command: ${fix.testCommand}`
+        : "Test command: none (add one with `temp remove` + `temp add --test-command` for a confident verdict)",
+    );
+    if (fix.addedAt) lines.push(`Added: ${fix.addedAt}`);
+  }
+
+  return cmdOk(lines.join("\n"), { tempFixes: listed });
+}
+
+export async function upstreamTempRemove(
+  args: { id: string },
+  ctx: { projectRoot: string },
+): Promise<CommandResult> {
+  const { projectRoot } = ctx;
+  const loaded = requireConfig(projectRoot);
+  if ("error" in loaded) return loaded.error;
+  const fixes = tempFixesOf(loaded.config);
+  const entry = fixes.find((fix) => fix.id === args.id);
+  if (!entry) {
+    return cmdErr(
+      `No temporary fix with id "${args.id}". Run \`super-dev upstream temp list\` to see registered fixes.`,
+      "TEMP_FIX_NOT_FOUND",
+    );
+  }
+
+  let written: string;
+  try {
+    written = saveConfig(projectRoot, { tempFixes: fixes.filter((fix) => fix.id !== args.id) });
+  } catch (e: unknown) {
+    return cmdErr(
+      `Failed to save upstream config: ${e instanceof Error ? e.message : String(e)}`,
+      "CONFIG_WRITE_ERROR",
+    );
+  }
+
+  return cmdOk(
+    [
+      `Removed temporary fix "${entry.id}" from the registry in ${written}.`,
+      "",
+      `Only the registry entry was removed. The code in the fix commits (${entry.commits.map(short).join(", ")}) was NOT reverted. If upstream now fixes the bug, revert or edit that code yourself.`,
+    ].join("\n"),
+    { removed: entry },
+  );
 }
 
 export {

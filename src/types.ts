@@ -120,6 +120,36 @@ export type UpstreamVerifyCommand =
   | string
   | { command: string; expect_empty?: boolean; expect_output?: string };
 
+/** Optional condition under which a temporary fix may be removed. */
+export interface UpstreamTempFixRemoveWhen {
+  /** Upstream commit expected to contain the real fix. */
+  upstreamCommit?: string;
+  /** Upstream pull request number expected to contain the real fix. */
+  pr?: number;
+  /** Upstream issue reference (free-form, e.g. "org/repo#123"). */
+  issue?: string;
+  /** Upstream version expected to contain the real fix. */
+  version?: string;
+  /** Free-text removal note. */
+  note?: string;
+}
+
+/**
+ * A temporary local fix to upstream code. Tracked only in the config
+ * registry: nothing is ever written into source files.
+ */
+export interface UpstreamTempFix {
+  id: string;
+  reason: string;
+  /** Full fix SHAs. Primary locator; files are derived from them, never stored. */
+  commits: string[];
+  removeWhen?: UpstreamTempFixRemoveWhen;
+  /** Regression test reproducing the bug. Exit 0 means the bug is absent. */
+  testCommand?: string;
+  /** ISO timestamp of when the entry was registered. */
+  addedAt?: string;
+}
+
 export interface UpstreamConfig {
   /** Git remote name. Defaults to "upstream" when the file omits it. */
   remote: string;
@@ -156,6 +186,12 @@ export interface UpstreamConfig {
   verify_timeout_ms?: number;
   /** Directory holding SQL migrations. Defaults to "supabase/migrations". */
   migrationsDir?: string;
+  /**
+   * Registry of temporary local fixes to upstream code that may become
+   * obsolete when upstream lands its own fix. `upstream status` reports a
+   * verdict per entry; removal is always the user's decision.
+   */
+  tempFixes?: UpstreamTempFix[];
   /** Unknown keys (e.g. `_comment`) are kept as-is. */
   [key: string]: unknown;
 }
