@@ -120,6 +120,66 @@ export type UpstreamVerifyCommand =
   | string
   | { command: string; expect_empty?: boolean; expect_output?: string };
 
+/** Optional condition under which a temporary fix may be removed. */
+export interface UpstreamTempFixRemoveWhen {
+  /** Upstream commit expected to contain the real fix. */
+  upstreamCommit?: string;
+  /** Upstream pull request number expected to contain the real fix. */
+  pr?: number;
+  /** Upstream issue reference (free-form, e.g. "org/repo#123"). */
+  issue?: string;
+  /** Upstream version expected to contain the real fix. */
+  version?: string;
+  /** Free-text removal note. */
+  note?: string;
+}
+
+/**
+ * A temporary local fix to upstream code. Tracked only in the config
+ * registry: nothing is ever written into source files.
+ */
+export interface UpstreamTempFix {
+  id: string;
+  reason: string;
+  /** Full fix SHAs. Primary locator; files are derived from them, never stored. */
+  commits: string[];
+  removeWhen?: UpstreamTempFixRemoveWhen;
+  /** Regression test reproducing the bug. Exit 0 means the bug is absent. */
+  testCommand?: string;
+  /** ISO timestamp of when the entry was registered. */
+  addedAt?: string;
+}
+
+/** Verdict on whether a temporary fix is still needed after upstream changes. */
+export type TempFixVerdict = "obsolete" | "likely-obsolete" | "needs-review" | "still-needed" | "unknown";
+
+/** Result of assessing one temporary fix against incoming upstream changes. */
+export interface TempFixAssessment {
+  id: string;
+  verdict: TempFixVerdict;
+  /** Human-readable evidence for every check that ran. */
+  evidence: string[];
+  /** Files touched by the fix commits. */
+  files: string[];
+  /** Fix files that upstream also changed in the compared range. */
+  overlappingFiles: string[];
+  patchIdMatches: { fixSha: string; upstreamSha: string }[];
+  /** Fix commits without an identical upstream patch whose changes upstream's tree already contains. */
+  contentMatches: string[];
+  referenceLanded: { kind: "commit" | "pr"; ref: string; upstreamSha?: string } | null;
+  test: {
+    ran: boolean;
+    result?:
+      | "passed-without-fix"
+      | "failed-without-fix"
+      | "fails-with-fix"
+      | "revert-conflict"
+      | "setup-failed"
+      | "skipped";
+    detail?: string;
+  };
+}
+
 export interface UpstreamConfig {
   /** Git remote name. Defaults to "upstream" when the file omits it. */
   remote: string;
@@ -156,6 +216,17 @@ export interface UpstreamConfig {
   verify_timeout_ms?: number;
   /** Directory holding SQL migrations. Defaults to "supabase/migrations". */
   migrationsDir?: string;
+  /**
+   * Registry of temporary local fixes to upstream code that may become
+   * obsolete when upstream lands its own fix. `upstream status` reports a
+   * verdict per entry; removal is always the user's decision.
+   */
+  tempFixes?: UpstreamTempFix[];
+  /**
+   * Makes `upstream verify` run the regression-test check for every temp fix
+   * that has a testCommand (in a throwaway git worktree with the fix reverted).
+   */
+  verifyTempFixes?: boolean;
   /** Unknown keys (e.g. `_comment`) are kept as-is. */
   [key: string]: unknown;
 }

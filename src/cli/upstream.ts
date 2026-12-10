@@ -8,6 +8,9 @@ import {
   upstreamResolve,
   upstreamResolveBatch,
   upstreamStatus,
+  upstreamTempAdd,
+  upstreamTempList,
+  upstreamTempRemove,
   upstreamVerify,
 } from "../lib/upstream-tools.js";
 import {
@@ -27,7 +30,7 @@ import {
 } from "./args.js";
 
 const UPSTREAM_USAGE =
-  "super-dev upstream <status|categorize|diff|resolve|resolve-batch|verify|complete|abort> [options]";
+  "super-dev upstream <status|categorize|diff|resolve|resolve-batch|verify|complete|abort|temp> [options]";
 
 export const UPSTREAM_HELP = `Usage: ${UPSTREAM_USAGE}
 
@@ -42,6 +45,7 @@ Subcommands:
   verify          Run verification gates and list diff artifacts
   complete        Commit the merge and optionally merge into a target branch
   abort           Abort an in-progress merge and clean up merge state
+  temp            Track temporary local fixes to upstream code (add, list, remove)
 
 Examples:
   super-dev upstream status --remote-url https://github.com/org/repo.git
@@ -50,6 +54,7 @@ Examples:
   super-dev upstream resolve-batch --strategy theirs
   super-dev upstream verify
   super-dev upstream complete --merge-to main
+  super-dev upstream temp add fix-null-deref --reason "Crash on empty input" --commit abc1234 --test-command "npm test -- null-deref"
 
 Run 'super-dev upstream <subcommand> --help' for subcommand options.
 `;
@@ -62,11 +67,12 @@ type UpstreamSubcommand =
   | "resolve-batch"
   | "verify"
   | "complete"
-  | "abort";
+  | "abort"
+  | "temp";
 
 const USAGE: Record<UpstreamSubcommand, string> = {
   status:
-    "super-dev upstream status [--remote <name>] [--branch <name>] [--remote-url <url>] [--base <commit>] [--verbose] [--start-merge] [--merge-branch <name>]",
+    "super-dev upstream status [--remote <name>] [--branch <name>] [--remote-url <url>] [--base <commit>] [--verbose] [--start-merge] [--merge-branch <name>] [--verify-temp]",
   categorize: "super-dev upstream categorize [--diff-stats]",
   diff: "super-dev upstream diff <file> [--context <lines>]",
   resolve:
@@ -74,10 +80,57 @@ const USAGE: Record<UpstreamSubcommand, string> = {
   "resolve-batch":
     "super-dev upstream resolve-batch --strategy <ours|theirs> [--category <name> | --file <path>...]",
   verify:
-    "super-dev upstream verify [--command <cmd>...] [--deps-installed] [--fix]",
+    "super-dev upstream verify [--command <cmd>...] [--deps-installed] [--fix] [--verify-temp]",
   complete:
     "super-dev upstream complete [--message <msg>] [--merge-to <branch>] [--no-cleanup] [--approve-artifact <path>...]",
   abort: "super-dev upstream abort",
+  temp: "super-dev upstream temp <add|list|remove> [options]",
+};
+
+type TempAction = "add" | "list" | "remove";
+
+const TEMP_USAGE: Record<TempAction, string> = {
+  add: "super-dev upstream temp add <id> --reason <text> --commit <sha> [--commit <sha>...] [--upstream-commit <sha>] [--pr <number>] [--issue <ref>] [--version <v>] [--note <text>] [--test-command <cmd>]",
+  list: "super-dev upstream temp list",
+  remove: "super-dev upstream temp remove <id>",
+};
+
+const TEMP_HELP: Record<TempAction, string> = {
+  add: `Usage: ${TEMP_USAGE.add}
+
+Register a temporary local fix to upstream code. Only the config registry is
+written; source files are never modified.
+
+Options:
+  --reason <text>           Required: why the fix exists
+  --commit <sha>            Required: commit containing the fix (repeatable)
+  --upstream-commit <sha>   Upstream commit expected to contain the real fix
+  --pr <number>             Upstream pull request expected to contain the real fix
+  --issue <ref>             Upstream issue reference
+  --version <v>             Upstream version expected to contain the real fix
+  --note <text>             Free-text removal condition
+  --test-command <cmd>      Strongly recommended: regression test that reproduces
+                            the bug (exit 0 = bug absent). It runs in a throwaway
+                            git worktree with the fix reverted, so the CLI can tell
+                            whether the fix is still needed.
+
+Example:
+  super-dev upstream temp add fix-null-deref --reason "Crash on empty input" --commit abc1234 --pr 123 --test-command "npm test -- null-deref"
+`,
+  list: `Usage: ${TEMP_USAGE.list}
+
+List registered temporary fixes with the files derived from their commits.
+
+Example:
+  super-dev upstream temp list
+`,
+  remove: `Usage: ${TEMP_USAGE.remove}
+
+Remove a temporary fix from the registry. The code in its commits is NOT reverted.
+
+Example:
+  super-dev upstream temp remove fix-null-deref
+`,
 };
 
 const SUBCOMMAND_HELP: Record<UpstreamSubcommand, string> = {
@@ -93,6 +146,7 @@ Options:
   --verbose               Show additional details
   --start-merge           Run baseline gates and start merging upstream
   --merge-branch <name>   Branch to merge on (default: new upstream-merge-<timestamp>)
+  --verify-temp           Run each temporary fix's --test-command in a throwaway git worktree with the fix reverted
 
 Example:
   super-dev upstream status --start-merge --merge-branch sync/upstream
@@ -152,6 +206,8 @@ Options:
   --command <cmd>         Verification command to run (repeatable; overrides config)
   --deps-installed        Indicate dependencies have already been installed
   --fix                   Append ' -- --fix' to lint commands
+  --verify-temp           Run each temporary fix's --test-command in a throwaway git worktree with the fix reverted
+                          (always on when the upstream config sets "verifyTempFixes": true)
 
 Example:
   super-dev upstream verify --command "npm run typecheck" --command "npm test"
@@ -176,7 +232,113 @@ Abort the in-progress merge, return to the previous branch, and clean up merge s
 Example:
   super-dev upstream abort
 `,
+  temp: `Usage: ${USAGE.temp}
+
+Track temporary local fixes to upstream code that may become obsolete when
+upstream lands its own fix. Tracking is registry-only (the upstream config);
+nothing is written into source files.
+
+Actions:
+  add <id>        Register a fix by its commit SHA(s); --test-command strongly recommended
+  list            List registered fixes with files derived from their commits
+  remove <id>     Remove a registry entry (does not revert the code)
+
+Example:
+  super-dev upstream temp add fix-null-deref --reason "Crash on empty input" --commit abc1234 --test-command "npm test -- null-deref"
+
+Run 'super-dev upstream temp <action> --help' for action options.
+`,
 };
+
+function isTempAction(value: string | undefined): value is TempAction {
+  return value !== undefined && Object.prototype.hasOwnProperty.call(TEMP_HELP, value);
+}
+
+function optionalString(
+  raw: string | boolean | (string | boolean)[] | undefined,
+): string | undefined {
+  return typeof raw === "string" ? raw : undefined;
+}
+
+async function runUpstreamTemp(
+  argv: string[],
+  ctx: CliContext,
+  help: boolean,
+): Promise<CommandResult | null> {
+  const action = argv[0];
+  if (help) {
+    process.stdout.write(isTempAction(action) ? TEMP_HELP[action] : SUBCOMMAND_HELP.temp);
+    return null;
+  }
+  if (!action) {
+    throw new CliError("Missing action for upstream temp.", { usage: USAGE.temp });
+  }
+  if (!isTempAction(action)) {
+    throw new CliError(`Unknown upstream temp action: ${action}.`, { usage: USAGE.temp });
+  }
+
+  const rest = argv.slice(1);
+  const usage = TEMP_USAGE[action];
+
+  switch (action) {
+    case "add": {
+      const { values, positionals } = parseSubcommandArgs(
+        rest,
+        {
+          reason: { type: "string" },
+          commit: { type: "string", multiple: true },
+          "upstream-commit": { type: "string" },
+          pr: { type: "string" },
+          issue: { type: "string" },
+          version: { type: "string" },
+          note: { type: "string" },
+          "test-command": { type: "string" },
+        },
+        usage,
+      );
+      const id = requirePositional(positionals, 0, "id", usage);
+      rejectExtraPositionals(positionals, 1, usage);
+
+      const reason = optionalString(values.reason);
+      if (reason === undefined || reason.trim() === "") {
+        throw new CliError("Missing required option: --reason <text>.", { usage });
+      }
+      const commits = stringList(values.commit);
+      if (commits.length === 0) {
+        throw new CliError("Missing required option: --commit <sha>.", { usage });
+      }
+      const pr = parseIntFlag(values.pr, "--pr", usage, { min: 1 });
+
+      return upstreamTempAdd(
+        {
+          id,
+          reason,
+          commits,
+          upstream_commit: optionalString(values["upstream-commit"]),
+          pr,
+          issue: optionalString(values.issue),
+          version: optionalString(values.version),
+          note: optionalString(values.note),
+          test_command: optionalString(values["test-command"]),
+        },
+        { projectRoot: ctx.projectRoot },
+      );
+    }
+
+    case "list": {
+      const { positionals } = parseSubcommandArgs(rest, {}, usage);
+      rejectExtraPositionals(positionals, 0, usage);
+      return upstreamTempList({}, { projectRoot: ctx.projectRoot });
+    }
+
+    case "remove": {
+      const { positionals } = parseSubcommandArgs(rest, {}, usage);
+      const id = requirePositional(positionals, 0, "id", usage);
+      rejectExtraPositionals(positionals, 1, usage);
+      return upstreamTempRemove({ id }, { projectRoot: ctx.projectRoot });
+    }
+  }
+}
 
 function resolveGateStream(ctx: CliContext): GateStream {
   return (
@@ -211,6 +373,9 @@ export async function runUpstream(
   }
 
   const subcommand = sub as UpstreamSubcommand;
+  if (subcommand === "temp") {
+    return runUpstreamTemp(argv.slice(1), ctx, help);
+  }
   if (help) {
     process.stdout.write(SUBCOMMAND_HELP[subcommand]);
     return null;
@@ -231,12 +396,14 @@ export async function runUpstream(
           verbose: { type: "boolean" },
           "start-merge": { type: "boolean" },
           "merge-branch": { type: "string" },
+          "verify-temp": { type: "boolean" },
         },
         usage,
       );
       rejectExtraPositionals(positionals, 0, usage);
 
       const startMerge = values["start-merge"] === true;
+      const verifyTemp = values["verify-temp"] === true;
       return upstreamStatus(
         {
           remote: typeof values.remote === "string" ? values.remote : undefined,
@@ -252,10 +419,11 @@ export async function runUpstream(
             typeof values["merge-branch"] === "string"
               ? values["merge-branch"]
               : undefined,
+          verify_temp: verifyTemp ? true : undefined,
         },
         {
           projectRoot: ctx.projectRoot,
-          stream: startMerge ? resolveGateStream(ctx) : undefined,
+          stream: startMerge || verifyTemp ? resolveGateStream(ctx) : undefined,
         },
       );
     }
@@ -437,6 +605,7 @@ export async function runUpstream(
           command: { type: "string", multiple: true },
           "deps-installed": { type: "boolean" },
           fix: { type: "boolean" },
+          "verify-temp": { type: "boolean" },
         },
         usage,
       );
@@ -448,6 +617,7 @@ export async function runUpstream(
           commands: commands.length > 0 ? commands : undefined,
           deps_installed: values["deps-installed"] === true ? true : undefined,
           fix: values.fix === true,
+          verify_temp: values["verify-temp"] === true ? true : undefined,
         },
         {
           projectRoot: ctx.projectRoot,

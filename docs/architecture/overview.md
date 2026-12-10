@@ -46,7 +46,7 @@ Summary: Zero-dependency Node CLI (`src/cli.ts` + `src/cli/*`, wrapped by Node-v
 
 ## 3. Domain Modules
 Status: existing
-Summary: Pure typed workflow engines in `src/lib/` (`upstream-tools`, `spec-tools`, `thread-history`, `todo-tools`, `update-tools`) returning structured `CommandResult<T>` payloads. `todo-tools` supports short readable IDs (`<slug>-<4hex>`), duplicate-goal protection, active-first reads, and incremental mutations (`create`, `check`, `uncheck`, `add`, `remove`, `update`, `read`, `write`, `clear`); `update-tools` manages `install.json`, skill symlinks, and optional `AGENTS.md` snippet syncing/removal.
+Summary: Pure typed workflow engines in `src/lib/` (`upstream-tools`, `spec-tools`, `thread-history`, `todo-tools`, `update-tools`) returning structured `CommandResult<T>` payloads. `upstream-tools` also tracks temporary local fixes to upstream code in a config registry (`upstream.tempFixes`) and reports a verdict per fix in `status` without ever removing one automatically. `todo-tools` supports short readable IDs (`<slug>-<4hex>`), duplicate-goal protection, active-first reads, and incremental mutations (`create`, `check`, `uncheck`, `add`, `remove`, `update`, `read`, `write`, `clear`); `update-tools` manages `install.json`, skill symlinks, and optional `AGENTS.md` snippet syncing/removal.
 
 ## 4. Lean MCP Server
 Status: existing
